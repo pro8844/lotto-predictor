@@ -1,6 +1,7 @@
 from pathlib import Path
 import os
 import re
+from datetime import datetime, timedelta, timezone
 import time
 import requests
 import numpy as np
@@ -13,7 +14,16 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib import font_manager
 
-HEADERS = {"User-Agent": "Mozilla/5.0"}
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json, text/html, */*;q=0.8",
+    "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8",
+    "Referer": "https://www.dhlottery.co.kr/",
+}
 NUM_COLS = [f"num{i}" for i in range(1, 7)]
 CSV_COLS = ["drwNo", "date", *NUM_COLS, "bnusNo"]
 PRIZE_COLS = ["drwNo", "prize1", "prize2", "prize3", "prize4", "prize5", "is_actual"]
@@ -36,8 +46,15 @@ STRATEGIES = [
 ]
 
 
+def estimate_latest_draw_no() -> int:
+    """1회차(2002-12-07 20:45 KST) 기준으로 현재 예상 최신 회차를 계산합니다."""
+    kst = timezone(timedelta(hours=9))
+    first_draw = datetime(2002, 12, 7, 20, 45, tzinfo=kst)
+    return max(1, (datetime.now(kst) - first_draw).days // 7 + 1)
+
+
 def get_latest_draw_no(fallback_from: int | None = None) -> int | None:
-    """동행복권 메인 페이지에서 최신 회차 번호를 파싱합니다."""
+    """동행복권 메인 HTML 파싱 실패 시 날짜 추정 + JSON API 폴백으로 최신 회차를 조회합니다."""
     url = "https://www.dhlottery.co.kr/common.do?method=main"
     try:
         res = requests.get(url, headers=HEADERS, timeout=10)
@@ -46,28 +63,25 @@ def get_latest_draw_no(fallback_from: int | None = None) -> int | None:
         el = soup.find("strong", id="lottoDrwNo")
         if el and el.text.strip().isdigit():
             return int(el.text.strip())
-    except requests.RequestException:
-        pass
+        print(f"[진단] 메인 페이지 HTTP {res.status_code}, #lottoDrwNo 미발견 -> JSON API 폴백")
+    except requests.RequestException as exc:
+        print(f"[진단] 메인 페이지 조회 실패 ({exc}) -> JSON API 폴백")
 
-    if fallback_from is not None:
-        probe = fallback_from + 1
-        last_valid = fallback_from
-        while True:
-            api_url = f"https://www.dhlottery.co.kr/common.do?method=getLottoNumber&drwNo={probe}"
-            try:
-                data = requests.get(api_url, headers=HEADERS, timeout=5).json()
-                if data.get("returnValue") == "success":
-                    last_valid = probe
-                    probe += 1
-                    time.sleep(0.03)
-                else:
-                    break
-            except requests.RequestException:
-                break
-        return last_valid
+    est = estimate_latest_draw_no()
+    for drw in [est + 1, est, est - 1, est - 2]:
+        api_url = f"https://www.dhlottery.co.kr/common.do?method=getLottoNumber&drwNo={drw}"
+        try:
+            res = requests.get(api_url, headers=HEADERS, timeout=10)
+            res.raise_for_status()
+            data = res.json()
+            if data.get("returnValue") == "success":
+                print(f"[진단] JSON API 폴백 성공: 최신 {drw}회차")
+                return drw
+        except (requests.RequestException, ValueError) as exc:
+            print(f"[진단] {drw}회차 API 실패: {exc}")
+        time.sleep(0.1)
 
-    return None
-
+    return fallback_from
 
 def fetch_draws_by_list(drw_list: list[int], sleep_sec: float = 0.03) -> pd.DataFrame:
     """요청된 회차 목록(당첨 번호 6개 + 보너스 번호)만 동행복권 API에서 수집합니다."""
