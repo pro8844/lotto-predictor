@@ -1,12 +1,10 @@
 from pathlib import Path
 import os
 import re
-from datetime import datetime, timedelta, timezone
 import time
 import requests
 import numpy as np
 import pandas as pd
-from bs4 import BeautifulSoup
 from sklearn.ensemble import HistGradientBoostingClassifier
 import matplotlib
 
@@ -28,7 +26,9 @@ HEADERS = {
 LT645_API_URL = "https://www.dhlottery.co.kr/lt645/selectPstLt645Info.do"
 _LT645_SESSION = requests.Session()
 _LT645_SESSION.headers.update(HEADERS)
-_LT645_CACHE: dict[int, dict] = {}NUM_COLS = [f"num{i}" for i in range(1, 7)]
+_LT645_CACHE: dict[int, dict] = {}
+
+NUM_COLS = [f"num{i}" for i in range(1, 7)]
 CSV_COLS = ["drwNo", "date", *NUM_COLS, "bnusNo"]
 PRIZE_COLS = ["drwNo", "prize1", "prize2", "prize3", "prize4", "prize5", "is_actual"]
 
@@ -52,23 +52,31 @@ STRATEGIES = [
 
 def _fetch_lt645_record(drw_no: int | None = None) -> dict | None:
     """동행복권 신규 JSON API(selectPstLt645Info.do)에서 회차 정보(번호+당첨금)를 조회합니다."""
-    if drw_no is not None and drw_no in _LT645_CACHE:
-        return _LT645_CACHE[drw_no]
+    drw_key = int(drw_no) if drw_no is not None else None
+    if drw_key is not None and drw_key in _LT645_CACHE:
+        return _LT645_CACHE[drw_key]
 
-    params = {"srchLtEpsd": drw_no} if drw_no is not None else None
+    params = {"srchLtEpsd": drw_key} if drw_key is not None else None
     try:
         res = _LT645_SESSION.get(LT645_API_URL, params=params, timeout=10)
         res.raise_for_status()
         payload = res.json()
-        items = (payload.get("data") or {}).get("list") or []
-        if not items:
+        data = payload.get("data") if isinstance(payload, dict) else None
+        items = data.get("list") if isinstance(data, dict) else None
+        if not isinstance(items, list) or not items:
             return None
         item = items[0]
-        if item.get("ltEpsd") is not None:
-            _LT645_CACHE[int(item["ltEpsd"])] = item
+        if not isinstance(item, dict):
+            return None
+        raw_epsd = item.get("ltEpsd")
+        if raw_epsd is not None:
+            epsd = int(raw_epsd)
+            _LT645_CACHE[epsd] = item
+            if drw_key is not None and epsd != drw_key:
+                return None
         return item
     except (requests.RequestException, ValueError, TypeError) as exc:
-        label = f"{drw_no}회차" if drw_no is not None else "최신 회차"
+        label = f"{drw_key}회차" if drw_key is not None else "최신 회차"
         print(f"[경고] {label} 신규 API 조회 실패: {exc}")
         return None
 
@@ -87,14 +95,16 @@ def get_latest_draw_no(fallback_from: int | None = None) -> int | None:
         return int(item["ltEpsd"])
 
     if fallback_from is not None:
-        probe = fallback_from + 1
-        last_valid = fallback_from
+        probe = int(fallback_from) + 1
+        last_valid = int(fallback_from)
         while True:
+            was_cached = probe in _LT645_CACHE
             rec = _fetch_lt645_record(probe)
-            if rec and rec.get("ltEpsd") is not None:
-                last_valid = int(rec["ltEpsd"])
+            if rec and rec.get("ltEpsd") is not None and int(rec["ltEpsd"]) == probe:
+                last_valid = probe
                 probe += 1
-                time.sleep(0.03)
+                if not was_cached:
+                    time.sleep(0.03)
             else:
                 break
         return last_valid
@@ -106,22 +116,33 @@ def fetch_draws_by_list(drw_list: list[int], sleep_sec: float = 0.03) -> pd.Data
     """요청된 회차 목록(당첨 번호 6개 + 보너스 번호)을 동행복권 신규 JSON API에서 수집합니다."""
     rows = []
     for drw in drw_list:
-        item = _fetch_lt645_record(drw)
-        if item and item.get("tm1WnNo") is not None:
-            nums = sorted(int(item[f"tm{i}WnNo"]) for i in range(1, 7))
-            row = {
-                "drwNo": int(item.get("ltEpsd", drw)),
-                "date": _format_ymd(item.get("ltRflYmd", "")),
-            }
-            for idx, val in enumerate(nums, start=1):
-                row[f"num{idx}"] = val
-            row["bnusNo"] = int(item["bnsWnNo"])
-            rows.append(row)
-        time.sleep(sleep_sec)
+        drw_key = int(drw)
+        was_cached = drw_key in _LT645_CACHE
+        item = _fetch_lt645_record(drw_key)
+        if (
+            item
+            and all(item.get(f"tm{i}WnNo") is not None for i in range(1, 7))
+            and item.get("bnsWnNo") is not None
+        ):
+            try:
+                nums = sorted(int(item[f"tm{i}WnNo"]) for i in range(1, 7))
+                row = {
+                    "drwNo": int(item.get("ltEpsd", drw_key)),
+                    "date": _format_ymd(item.get("ltRflYmd", "")),
+                }
+                for idx, val in enumerate(nums, start=1):
+                    row[f"num{idx}"] = val
+                row["bnusNo"] = int(item["bnsWnNo"])
+                rows.append(row)
+            except (ValueError, TypeError) as exc:
+                print(f"[경고] {drw_key}회차 당첨번호 파싱 실패: {exc}")
+        if not was_cached and sleep_sec > 0:
+            time.sleep(sleep_sec)
 
     if not rows:
         return pd.DataFrame(columns=CSV_COLS)
     return pd.DataFrame(rows, columns=CSV_COLS).sort_values("drwNo").reset_index(drop=True)
+
 
 def load_or_update_lotto_csv(
     csv_path: str = "lotto_history.csv",
@@ -203,7 +224,11 @@ def fetch_draw_prizes(drw_no: int) -> tuple[dict[str, int], bool]:
         for rank_idx in range(1, 6):
             raw_amt = item.get(f"rnk{rank_idx}WnAmt")
             if raw_amt is not None:
-                amt = int(raw_amt)
+                try:
+                    cleaned = raw_amt.replace(",", "").strip() if isinstance(raw_amt, str) else raw_amt
+                    amt = int(cleaned)
+                except (ValueError, TypeError):
+                    continue
                 if amt > 0:
                     parsed[f"{rank_idx}등"] = amt
 
@@ -212,6 +237,7 @@ def fetch_draw_prizes(drw_no: int) -> tuple[dict[str, int], bool]:
 
     merged = {**FALLBACK_PRIZE_MAP, **parsed}
     return merged, False
+
 
 def load_or_update_prizes_csv(
     drw_list: list[int],
@@ -259,6 +285,7 @@ def load_or_update_prizes_csv(
         new_rows = []
         actual_ok = 0
         for drw in missing_drws:
+            was_cached = int(drw) in _LT645_CACHE
             prize_map, is_actual = fetch_draw_prizes(drw)
             if is_actual:
                 actual_ok += 1
@@ -271,7 +298,8 @@ def load_or_update_prizes_csv(
                 "prize5": prize_map["5등"],
                 "is_actual": is_actual,
             })
-            time.sleep(sleep_sec)
+            if not was_cached and sleep_sec > 0:
+                time.sleep(sleep_sec)
 
         new_df = pd.DataFrame(new_rows, columns=PRIZE_COLS)
         combined = new_df if cached_df.empty else pd.concat([cached_df, new_df], ignore_index=True)
