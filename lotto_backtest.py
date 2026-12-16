@@ -20,11 +20,15 @@ HEADERS = {
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/131.0.0.0 Safari/537.36"
     ),
-    "Accept": "application/json, text/html, */*;q=0.8",
+    "Accept": "application/json, text/javascript, */*; q=0.01",
     "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8",
-    "Referer": "https://www.dhlottery.co.kr/",
+    "X-Requested-With": "XMLHttpRequest",
+    "Referer": "https://www.dhlottery.co.kr/lt645/result",
 }
-NUM_COLS = [f"num{i}" for i in range(1, 7)]
+LT645_API_URL = "https://www.dhlottery.co.kr/lt645/selectPstLt645Info.do"
+_LT645_SESSION = requests.Session()
+_LT645_SESSION.headers.update(HEADERS)
+_LT645_CACHE: dict[int, dict] = {}NUM_COLS = [f"num{i}" for i in range(1, 7)]
 CSV_COLS = ["drwNo", "date", *NUM_COLS, "bnusNo"]
 PRIZE_COLS = ["drwNo", "prize1", "prize2", "prize3", "prize4", "prize5", "is_actual"]
 
@@ -46,67 +50,78 @@ STRATEGIES = [
 ]
 
 
-def estimate_latest_draw_no() -> int:
-    """1회차(2002-12-07 20:45 KST) 기준으로 현재 예상 최신 회차를 계산합니다."""
-    kst = timezone(timedelta(hours=9))
-    first_draw = datetime(2002, 12, 7, 20, 45, tzinfo=kst)
-    return max(1, (datetime.now(kst) - first_draw).days // 7 + 1)
+def _fetch_lt645_record(drw_no: int | None = None) -> dict | None:
+    """동행복권 신규 JSON API(selectPstLt645Info.do)에서 회차 정보(번호+당첨금)를 조회합니다."""
+    if drw_no is not None and drw_no in _LT645_CACHE:
+        return _LT645_CACHE[drw_no]
+
+    params = {"srchLtEpsd": drw_no} if drw_no is not None else None
+    try:
+        res = _LT645_SESSION.get(LT645_API_URL, params=params, timeout=10)
+        res.raise_for_status()
+        payload = res.json()
+        items = (payload.get("data") or {}).get("list") or []
+        if not items:
+            return None
+        item = items[0]
+        if item.get("ltEpsd") is not None:
+            _LT645_CACHE[int(item["ltEpsd"])] = item
+        return item
+    except (requests.RequestException, ValueError, TypeError) as exc:
+        label = f"{drw_no}회차" if drw_no is not None else "최신 회차"
+        print(f"[경고] {label} 신규 API 조회 실패: {exc}")
+        return None
+
+
+def _format_ymd(ymd: str) -> str:
+    digits = re.sub(r"[^0-9]", "", str(ymd or ""))
+    if len(digits) == 8:
+        return f"{digits[:4]}-{digits[4:6]}-{digits[6:8]}"
+    return str(ymd or "")
 
 
 def get_latest_draw_no(fallback_from: int | None = None) -> int | None:
-    """동행복권 메인 HTML 파싱 실패 시 날짜 추정 + JSON API 폴백으로 최신 회차를 조회합니다."""
-    url = "https://www.dhlottery.co.kr/common.do?method=main"
-    try:
-        res = requests.get(url, headers=HEADERS, timeout=10)
-        res.raise_for_status()
-        soup = BeautifulSoup(res.text, "html.parser")
-        el = soup.find("strong", id="lottoDrwNo")
-        if el and el.text.strip().isdigit():
-            return int(el.text.strip())
-        print(f"[진단] 메인 페이지 HTTP {res.status_code}, #lottoDrwNo 미발견 -> JSON API 폴백")
-    except requests.RequestException as exc:
-        print(f"[진단] 메인 페이지 조회 실패 ({exc}) -> JSON API 폴백")
+    """동행복권 신규 JSON API에서 최신 회차 번호를 조회합니다."""
+    item = _fetch_lt645_record(None)
+    if item and item.get("ltEpsd") is not None:
+        return int(item["ltEpsd"])
 
-    est = estimate_latest_draw_no()
-    for drw in [est + 1, est, est - 1, est - 2]:
-        api_url = f"https://www.dhlottery.co.kr/common.do?method=getLottoNumber&drwNo={drw}"
-        try:
-            res = requests.get(api_url, headers=HEADERS, timeout=10)
-            res.raise_for_status()
-            data = res.json()
-            if data.get("returnValue") == "success":
-                print(f"[진단] JSON API 폴백 성공: 최신 {drw}회차")
-                return drw
-        except (requests.RequestException, ValueError) as exc:
-            print(f"[진단] {drw}회차 API 실패: {exc}")
-        time.sleep(0.1)
+    if fallback_from is not None:
+        probe = fallback_from + 1
+        last_valid = fallback_from
+        while True:
+            rec = _fetch_lt645_record(probe)
+            if rec and rec.get("ltEpsd") is not None:
+                last_valid = int(rec["ltEpsd"])
+                probe += 1
+                time.sleep(0.03)
+            else:
+                break
+        return last_valid
 
-    return fallback_from
+    return None
+
 
 def fetch_draws_by_list(drw_list: list[int], sleep_sec: float = 0.03) -> pd.DataFrame:
-    """요청된 회차 목록(당첨 번호 6개 + 보너스 번호)만 동행복권 API에서 수집합니다."""
+    """요청된 회차 목록(당첨 번호 6개 + 보너스 번호)을 동행복권 신규 JSON API에서 수집합니다."""
     rows = []
     for drw in drw_list:
-        api_url = f"https://www.dhlottery.co.kr/common.do?method=getLottoNumber&drwNo={drw}"
-        try:
-            res = requests.get(api_url, headers=HEADERS, timeout=5)
-            res.raise_for_status()
-            data = res.json()
-            if data.get("returnValue") == "success":
-                nums = sorted(int(data[f"drwtNo{i}"]) for i in range(1, 7))
-                row = {"drwNo": int(drw), "date": data["drwNoDate"]}
-                for idx, val in enumerate(nums, start=1):
-                    row[f"num{idx}"] = val
-                row["bnusNo"] = int(data["bnusNo"])
-                rows.append(row)
-        except requests.RequestException as exc:
-            print(f"[경고] {drw}회차 API 조회 실패: {exc}")
+        item = _fetch_lt645_record(drw)
+        if item and item.get("tm1WnNo") is not None:
+            nums = sorted(int(item[f"tm{i}WnNo"]) for i in range(1, 7))
+            row = {
+                "drwNo": int(item.get("ltEpsd", drw)),
+                "date": _format_ymd(item.get("ltRflYmd", "")),
+            }
+            for idx, val in enumerate(nums, start=1):
+                row[f"num{idx}"] = val
+            row["bnusNo"] = int(item["bnsWnNo"])
+            rows.append(row)
         time.sleep(sleep_sec)
 
     if not rows:
         return pd.DataFrame(columns=CSV_COLS)
     return pd.DataFrame(rows, columns=CSV_COLS).sort_values("drwNo").reset_index(drop=True)
-
 
 def load_or_update_lotto_csv(
     csv_path: str = "lotto_history.csv",
@@ -180,51 +195,23 @@ def load_or_update_lotto_csv(
 
 
 def fetch_draw_prizes(drw_no: int) -> tuple[dict[str, int], bool]:
-    """동행복권 회차별 당첨결과 페이지(byWin)에서 실제 1~5등 '1게임당 당첨금액'을 파싱합니다."""
-    url = f"https://www.dhlottery.co.kr/gameResult.do?method=byWin&drwNo={drw_no}"
+    """동행복권 신규 JSON API에서 실제 1~5등 '1게임당 당첨금액'을 조회합니다."""
+    item = _fetch_lt645_record(drw_no)
     parsed: dict[str, int] = {}
 
-    try:
-        res = requests.get(url, headers=HEADERS, timeout=10)
-        res.raise_for_status()
-
-        if not res.encoding or res.encoding.lower() in ("iso-8859-1", "ascii"):
-            res.encoding = res.apparent_encoding or "euc-kr"
-
-        soup = BeautifulSoup(res.text, "html.parser")
-        table = soup.select_one("table.tbl_data.tbl_data_col")
-        if table is None:
-            for candidate in soup.find_all("table"):
-                if "1게임당 당첨금액" in candidate.get_text():
-                    table = candidate
-                    break
-
-        if table is not None:
-            prize_col_idx = 3
-            headers = [th.get_text(" ", strip=True) for th in table.select("thead th")]
-            for idx, header_text in enumerate(headers):
-                if "1게임당" in header_text:
-                    prize_col_idx = idx
-                    break
-
-            for tr in table.select("tbody tr"):
-                tds = tr.find_all("td")
-                if len(tds) <= prize_col_idx:
-                    continue
-                rank_text = tds[0].get_text(strip=True)
-                if rank_text in FALLBACK_PRIZE_MAP:
-                    digits = re.sub(r"[^0-9]", "", tds[prize_col_idx].get_text(strip=True))
-                    if digits:
-                        parsed[rank_text] = int(digits)
-    except requests.RequestException as exc:
-        print(f"[경고] {drw_no}회차 당첨금 페이지 조회 실패: {exc}")
+    if item:
+        for rank_idx in range(1, 6):
+            raw_amt = item.get(f"rnk{rank_idx}WnAmt")
+            if raw_amt is not None:
+                amt = int(raw_amt)
+                if amt > 0:
+                    parsed[f"{rank_idx}등"] = amt
 
     if all(rank in parsed for rank in FALLBACK_PRIZE_MAP):
         return parsed, True
 
     merged = {**FALLBACK_PRIZE_MAP, **parsed}
     return merged, False
-
 
 def load_or_update_prizes_csv(
     drw_list: list[int],
