@@ -12,6 +12,18 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib import font_manager
 
+from lotto_algorithms import (
+    build_anti_popularity_context,
+    fit_dirichlet_ising_params,
+    prepare_dpp_number_kernel,
+    recommend_anti_popularity_ev,
+    recommend_covering_anti_pop,
+    recommend_covering_dirichlet,
+    recommend_covering_uniform,
+    recommend_dirichlet_ising_mcmc,
+    recommend_k_dpp,
+)
+
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -40,13 +52,19 @@ FALLBACK_PRIZE_MAP = {
     "5등": 5_000,
 }
 
-# (전략명, ML 확률 사용 여부, 통계 필터 사용 여부, 난수 시드 오프셋)
+# (전략명, 실행 모드, 난수 시드 오프셋)
 BASELINE_NAME = "완전 무작위 기준선"
 STRATEGIES = [
-    ("ML + 통계 필터", True, True, 0),
-    ("순수 ML 확률 (필터 없음)", True, False, 100_000),
-    ("순수 통계 필터 (균등 확률)", False, True, 200_000),
-    (BASELINE_NAME, False, False, 300_000),
+    ("ML + 통계 필터", "ml_filter", 0),
+    ("순수 ML 확률 (필터 없음)", "ml_only", 100_000),
+    ("순수 통계 필터 (균등 확률)", "filter_only", 200_000),
+    (BASELINE_NAME, "random", 300_000),
+    ("1. 파리뮤추얼 EV (Anti-Pop)", "anti_pop", 400_000),
+    ("2. 커버링 휠링 (균등)", "covering", 500_000),
+    ("2-A. 커버링 + Dirichlet 축소", "covering_dirichlet", 550_000),
+    ("2-B. 커버링 + Anti-Pop 하이브리드", "covering_anti_pop", 580_000),
+    ("3. 2단계 k-DPP", "k_dpp", 600_000),
+    ("4. Dirichlet-Ising MCMC", "dirichlet_ising", 700_000),
 ]
 
 
@@ -497,9 +515,11 @@ def evaluate_games(
     """보너스 번호와 회차별 실제 1~5등 당첨금을 반영해 채점합니다."""
     c1 = c2 = c3 = c4 = c5 = 0
     payout = 0
+    total_matched = 0
     for g in games:
         g_set = set(g)
         hits = len(g_set & actual_set)
+        total_matched += hits
         bonus_hit = (bonus_num is not None) and (bonus_num in g_set)
 
         if hits == 6:
@@ -521,12 +541,15 @@ def evaluate_games(
     cost = len(games) * ticket_price
     profit = payout - cost
     roi_pct = (profit / cost) * 100.0 if cost > 0 else 0.0
+    any_hit = int((c1 + c2 + c3 + c4 + c5) > 0)
     return {
         "games": len(games),
         "cost": cost,
         "payout": payout,
         "profit": profit,
         "roi_pct": roi_pct,
+        "any_hit": any_hit,
+        "total_matched": total_matched,
         "hit_1st": c1,
         "hit_2nd": c2,
         "hit_3rd": c3,
@@ -541,6 +564,9 @@ def aggregate_seed_run(records: list[dict], seed: int, strategy_name: str) -> di
     total_payout = int(df["payout"].sum())
     total_profit = total_payout - total_cost
     overall_roi_pct = (total_profit / total_cost) * 100.0 if total_cost > 0 else 0.0
+    draw_hit_rate_pct = float(df["any_hit"].mean() * 100.0) if len(df) > 0 else 0.0
+    total_games = int(df["games"].sum())
+    avg_matched = float(df["total_matched"].sum() / total_games) if total_games > 0 else 0.0
 
     return {
         "seed": seed,
@@ -550,6 +576,8 @@ def aggregate_seed_run(records: list[dict], seed: int, strategy_name: str) -> di
         "3등": int(df["hit_3rd"].sum()),
         "4등": int(df["hit_4th"].sum()),
         "5등": int(df["hit_5th"].sum()),
+        "회차당_당첨률(%)": draw_hit_rate_pct,
+        "평균_일치개수": avg_matched,
         "총구매액": total_cost,
         "총당첨금": total_payout,
         "순손익": total_profit,
@@ -567,7 +595,10 @@ def run_multi_seed_backtest(
     lookback: int = 20,
     prize_csv_path: str = "lotto_prizes.csv",
     ticket_price: int = 1_000,
+    strategies: list[tuple[str, str, int]] | None = None,
 ):
+    active_strategies = strategies if strategies is not None else STRATEGIES
+
     eval_drws, prob_by_drw = precompute_rolling_probabilities(
         df_draws=df_draws,
         window_size=window_size,
@@ -577,47 +608,131 @@ def run_multi_seed_backtest(
 
     prize_by_drw = load_or_update_prizes_csv(eval_drws, csv_path=prize_csv_path)
 
+    df_sorted = df_draws.sort_values("drwNo").reset_index(drop=True)
+    all_drw_nos = df_sorted["drwNo"].astype(int).tolist()
+    all_nums_list = df_sorted["nums"].tolist()
+    drw_to_idx = {d: idx for idx, d in enumerate(all_drw_nos)}
+
     drw_to_actual = {
         int(row["drwNo"]): (
             set(row["nums"]),
             int(row["bnusNo"]) if pd.notna(row["bnusNo"]) else None,
         )
-        for _, row in df_draws.iterrows()
+        for _, row in df_sorted.iterrows()
     }
+
+    # 회차별 고도화 알고리즘 인과 컨텍스트(strictly < target_drw) 1회 사전 계산
+    anti_pop_ctx_by_drw: dict[int, dict] = {}
+    dpp_kernel_by_drw: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    ising_params_by_drw: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+    dirichlet_probs_by_drw: dict[int, np.ndarray] = {}
+
+    active_modes = {mode for _, mode, _ in active_strategies}
+    need_anti_pop = bool(active_modes & {"anti_pop", "covering_anti_pop"})
+    need_dirichlet = bool(active_modes & {"dirichlet_ising", "covering_dirichlet", "covering_anti_pop"})
+    for target_drw in eval_drws:
+        t_idx = drw_to_idx[target_drw]
+        past_draws = all_nums_list[:t_idx]
+        past_drw_nos = all_drw_nos[:t_idx]
+
+        if need_anti_pop:
+            causal_prizes = {d: pm for d, pm in prize_by_drw.items() if d < target_drw}
+            anti_pop_ctx_by_drw[target_drw] = build_anti_popularity_context(
+                history_draws=past_draws,
+                history_drw_nos=past_drw_nos,
+                prize_by_drw=causal_prizes,
+            )
+        if "k_dpp" in active_modes:
+            dpp_kernel_by_drw[target_drw] = prepare_dpp_number_kernel(
+                proba_by_num=prob_by_drw[target_drw],
+            )
+        if need_dirichlet:
+            h_vec, j_mat, p_post, _ = fit_dirichlet_ising_params(past_draws)
+            ising_params_by_drw[target_drw] = (h_vec, j_mat)
+            dirichlet_probs_by_drw[target_drw] = p_post
 
     per_seed_rows = []
 
     for seed in seeds:
-        rng_map = {name: np.random.default_rng(seed + offset) for name, _, _, offset in STRATEGIES}
-        records_map = {name: [] for name, _, _, _ in STRATEGIES}
+        rng_map = {name: np.random.default_rng(seed + offset) for name, _, offset in active_strategies}
+        records_map = {name: [] for name, _, _ in active_strategies}
 
         for target_drw in eval_drws:
             actual_set, bonus_num = drw_to_actual[target_drw]
             prize_map = prize_by_drw[target_drw]
             prob_map = prob_by_drw[target_drw]
 
-            for name, use_ml, use_filter, _ in STRATEGIES:
-                games = recommend_games(
-                    n_games=games_per_draw,
-                    rng=rng_map[name],
-                    proba_by_num=prob_map if use_ml else None,
-                    use_filter=use_filter,
-                )
+            for name, mode, _ in active_strategies:
+                rng = rng_map[name]
+                if mode == "ml_filter":
+                    games = recommend_games(games_per_draw, rng, proba_by_num=prob_map, use_filter=True)
+                elif mode == "ml_only":
+                    games = recommend_games(games_per_draw, rng, proba_by_num=prob_map, use_filter=False)
+                elif mode == "filter_only":
+                    games = recommend_games(games_per_draw, rng, proba_by_num=None, use_filter=True)
+                elif mode == "random":
+                    games = recommend_games(games_per_draw, rng, proba_by_num=None, use_filter=False)
+                elif mode == "anti_pop":
+                    games = recommend_anti_popularity_ev(
+                        n_games=games_per_draw,
+                        rng=rng,
+                        history_draws=[],
+                        history_drw_nos=[],
+                        precomputed_ctx=anti_pop_ctx_by_drw[target_drw],
+                    )
+                elif mode == "covering":
+                    games = recommend_covering_uniform(
+                        n_games=games_per_draw,
+                        rng=rng,
+                    )
+                elif mode == "covering_dirichlet":
+                    games = recommend_covering_dirichlet(
+                        n_games=games_per_draw,
+                        rng=rng,
+                        dirichlet_probs=dirichlet_probs_by_drw[target_drw],
+                    )
+                elif mode == "covering_anti_pop":
+                    games = recommend_covering_anti_pop(
+                        n_games=games_per_draw,
+                        rng=rng,
+                        dirichlet_probs=dirichlet_probs_by_drw[target_drw],
+                        anti_pop_ctx=anti_pop_ctx_by_drw[target_drw],
+                    )
+                elif mode == "k_dpp":
+                    games = recommend_k_dpp(
+                        n_games=games_per_draw,
+                        rng=rng,
+                        proba_by_num=prob_map,
+                        precomputed_kernel=dpp_kernel_by_drw[target_drw],
+                    )
+                elif mode == "dirichlet_ising":
+                    h_vec, j_mat = ising_params_by_drw[target_drw]
+                    games = recommend_dirichlet_ising_mcmc(
+                        n_games=games_per_draw,
+                        rng=rng,
+                        h=h_vec,
+                        J=j_mat,
+                    )
+                else:
+                    raise ValueError(f"알 수 없는 전략 모드: {mode}")
+
                 records_map[name].append(
                     evaluate_games(games, actual_set, bonus_num, prize_map, ticket_price)
                 )
 
-        for name, _, _, _ in STRATEGIES:
+        for name, _, _ in active_strategies:
             per_seed_rows.append(aggregate_seed_run(records_map[name], seed, name))
 
     per_seed_df = pd.DataFrame(per_seed_rows)
-    strategy_order = [name for name, _, _, _ in STRATEGIES]
+    strategy_order = [name for name, _, _ in active_strategies]
 
     agg_summary = (
         per_seed_df
         .groupby("전략", sort=False)
         .agg(
             시드수=("seed", "count"),
+            회차당_당첨률=("회차당_당첨률(%)", "mean"),
+            평균_일치개수=("평균_일치개수", "mean"),
             평균_1등=("1등", "mean"),
             평균_2등=("2등", "mean"),
             평균_3등=("3등", "mean"),
@@ -632,8 +747,18 @@ def run_multi_seed_backtest(
         .reset_index()
     )
 
-    for col in ["평균_1등", "평균_2등", "평균_3등", "평균_4등", "평균_5등", "평균_수익률", "수익률_표준편차"]:
+    for col in [
+        "회차당_당첨률",
+        "평균_1등",
+        "평균_2등",
+        "평균_3등",
+        "평균_4등",
+        "평균_5등",
+        "평균_수익률",
+        "수익률_표준편차",
+    ]:
         agg_summary[col] = agg_summary[col].round(3)
+    agg_summary["평균_일치개수"] = agg_summary["평균_일치개수"].round(4)
     for col in ["평균_당첨금", "평균_순손익"]:
         agg_summary[col] = agg_summary[col].round(0).astype(int)
 
@@ -643,24 +768,33 @@ def run_multi_seed_backtest(
         .reindex(columns=strategy_order)
         .round(2)
     )
+    hit_rate_pivot = (
+        per_seed_df
+        .pivot(index="seed", columns="전략", values="회차당_당첨률(%)")
+        .reindex(columns=strategy_order)
+    )
 
-    baseline_roi = roi_pivot[BASELINE_NAME]
     vs_baseline_rows = []
-    for name in strategy_order:
-        if name == BASELINE_NAME:
-            continue
-        diff = roi_pivot[name] - baseline_roi
-        wins = int((diff > 0).sum())
-        losses = int((diff < 0).sum())
-        ties = int((diff == 0).sum())
-        vs_baseline_rows.append({
-            "비교전략": name,
-            "기준선대비_평균차이(%p)": round(float(diff.mean()), 2),
-            "우세(승)": wins,
-            "열세(패)": losses,
-            "무승부": ties,
-            "승률(%)": round(wins / len(seeds) * 100.0, 1),
-        })
+    if BASELINE_NAME in roi_pivot.columns:
+        baseline_roi = roi_pivot[BASELINE_NAME]
+        baseline_hr = hit_rate_pivot[BASELINE_NAME]
+        for name in strategy_order:
+            if name == BASELINE_NAME:
+                continue
+            diff = roi_pivot[name] - baseline_roi
+            hr_diff = hit_rate_pivot[name] - baseline_hr
+            wins = int((diff > 0).sum())
+            losses = int((diff < 0).sum())
+            ties = int((diff == 0).sum())
+            vs_baseline_rows.append({
+                "비교전략": name,
+                "ROI_평균차이(%p)": round(float(diff.mean()), 2),
+                "당첨률_차이(%p)": round(float(hr_diff.mean()), 2),
+                "우세(승)": wins,
+                "열세(패)": losses,
+                "무승부": ties,
+                "승률(%)": round(wins / len(seeds) * 100.0, 1),
+            })
     vs_baseline_df = pd.DataFrame(vs_baseline_rows)
 
     return agg_summary, vs_baseline_df, roi_pivot, per_seed_df
@@ -705,17 +839,28 @@ def save_backtest_charts(
         "순수 ML 확률 (필터 없음)": "ML Only",
         "순수 통계 필터 (균등 확률)": "Filter Only",
         "완전 무작위 기준선": "Random Baseline",
+        "1. 파리뮤추얼 EV (Anti-Pop)": "1. Anti-Pop EV",
+        "2. 커버링 휠링 (균등)": "2. Covering (Unif)",
+        "2-A. 커버링 + Dirichlet 축소": "2-A. Covering+Dir",
+        "2-B. 커버링 + Anti-Pop 하이브리드": "2-B. Covering+AP",
+        "3. 2단계 k-DPP": "3. Two-Level k-DPP",
+        "4. Dirichlet-Ising MCMC": "4. Dirichlet-Ising",
     }
     display_labels = (
         strategy_order
         if has_kr_font
         else [en_label_map.get(s, s) for s in strategy_order]
     )
-    colors = ["#2563EB", "#0EA5E9", "#10B981", "#64748B"]
+    palette = [
+        "#2563EB", "#0EA5E9", "#10B981", "#64748B",
+        "#F59E0B", "#EF4444", "#D97706", "#DC2626", "#8B5CF6", "#EC4899",
+    ]
+    colors = [palette[i % len(palette)] for i in range(len(strategy_order))]
     n_seeds = len(roi_pivot)
+    n_strats = len(strategy_order)
 
     # 1. 시드별 누적 수익률(%) 분포 박스플롯
-    fig, ax = plt.subplots(figsize=(10, 6))
+    fig, ax = plt.subplots(figsize=(max(10, 1.55 * n_strats), 6.2))
     data_list = [roi_pivot[col].dropna().values for col in strategy_order]
 
     bp = ax.boxplot(
@@ -775,9 +920,9 @@ def save_backtest_charts(
     )
 
     ax.set_title(
-        f"4개 전략 시드별 누적 수익률(%) 분포 ({n_seeds}회 반복)"
+        f"{n_strats}개 전략 시드별 누적 수익률(%) 분포 ({n_seeds}회 반복)"
         if has_kr_font
-        else f"Cumulative ROI (%) Distribution Across {n_seeds} Seeds",
+        else f"Cumulative ROI (%) Distribution Across {n_seeds} Seeds ({n_strats} Strategies)",
         fontsize=13,
         fontweight="bold",
         pad=14,
@@ -785,7 +930,7 @@ def save_backtest_charts(
     ax.set_ylabel("누적 수익률 (%)" if has_kr_font else "Cumulative ROI (%)", fontsize=11)
     ax.grid(axis="y", linestyle="--", alpha=0.35)
     ax.legend(loc="upper right", frameon=True)
-    plt.xticks(rotation=10)
+    plt.xticks(rotation=20, ha="right")
     fig.tight_layout()
 
     roi_path = out_path / "roi_boxplot.png"
@@ -796,7 +941,7 @@ def save_backtest_charts(
     summary_indexed = agg_summary.set_index("전략").reindex(strategy_order)
 
     fig, (ax_5th, ax_high) = plt.subplots(
-        1, 2, figsize=(13, 5.5), gridspec_kw={"width_ratios": [1.0, 1.5]}
+        1, 2, figsize=(max(13, 1.8 * n_strats), 5.8), gridspec_kw={"width_ratios": [1.0, 1.5]}
     )
 
     vals_5th = summary_indexed["평균_5등"].values
@@ -824,7 +969,7 @@ def save_backtest_charts(
     high_cols = ["평균_4등", "평균_3등", "평균_2등", "평균_1등"]
     high_labels = ["4등", "3등", "2등", "1등"] if has_kr_font else ["4th", "3rd", "2nd", "1st"]
     x_rank = np.arange(len(high_cols))
-    bar_width = 0.19
+    bar_width = min(0.19, 0.80 / max(n_strats, 1))
 
     max_high = float(summary_indexed[high_cols].to_numpy().max())
     for s_idx, (strat, label, color) in enumerate(zip(strategy_order, display_labels, colors)):
@@ -851,7 +996,7 @@ def save_backtest_charts(
     ax_high.legend(loc="upper right", fontsize=9, frameon=True)
 
     fig.suptitle(
-        f"4개 전략 평균 등수별 적중 횟수 비교 ({n_seeds}회 반복)"
+        f"{n_strats}개 전략 평균 등수별 적중 횟수 비교 ({n_seeds}회 반복)"
         if has_kr_font
         else f"Average Hits by Prize Rank ({n_seeds} Seeds)",
         fontsize=13,
@@ -910,8 +1055,9 @@ def send_backtest_charts_to_telegram(
     """수익률 박스플롯과 평균 적중 막대그래프 2장을 텔레그램으로 순차 전송합니다."""
     seed_note = f" ({n_seeds}개 시드 반복)" if n_seeds is not None else ""
 
-    roi_caption_lines = [f"📊 4개 전략 누적 수익률(%) 분포{seed_note}"]
-    hits_caption_lines = [f"🎯 4개 전략 평균 등수별 적중 횟수{seed_note}"]
+    n_strats = len(agg_summary) if agg_summary is not None and not agg_summary.empty else len(STRATEGIES)
+    roi_caption_lines = [f"📊 {n_strats}개 전략 누적 수익률(%) 분포{seed_note}"]
+    hits_caption_lines = [f"🎯 {n_strats}개 전략 평균 등수별 적중 횟수{seed_note}"]
 
     if agg_summary is not None and not agg_summary.empty:
         for _, row in agg_summary.iterrows():
@@ -947,13 +1093,13 @@ if __name__ == "__main__":
         ticket_price=1_000,
     )
 
-    print(f"\n=== 4개 전략 멀티 시드({len(seed_list)}회, 실제 당첨금 기준) 평균 성과 비교 ===")
+    print(f"\n=== {len(STRATEGIES)}개 전략 멀티 시드({len(seed_list)}회, 실제 당첨금 기준) 평균 성과 비교 ===")
     print(agg_summary.to_string(index=False))
 
     print(f"\n=== '{BASELINE_NAME}' 대비 전략별 맞대결(Head-to-Head) 결과 ===")
     print(vs_baseline_df.to_string(index=False))
 
-    print("\n=== 시드별 4개 전략 누적 수익률(%) 상세 비교 (상위 10개 시드) ===")
+    print(f"\n=== 시드별 {len(STRATEGIES)}개 전략 누적 수익률(%) 상세 비교 (상위 10개 시드) ===")
     print(roi_pivot.head(10).reset_index().to_string(index=False))
 
     roi_img, hits_img = save_backtest_charts(

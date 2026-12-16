@@ -4,8 +4,19 @@ on:
   schedule:
     # 매주 월요일 UTC 00:00 = 한국 시간(KST) 월요일 09:00
     - cron: "0 0 * * 1"
-  # GitHub Actions 탭에서 수동 즉시 실행 가능
+  # GitHub Actions 탭에서 수동 즉시 실행 가능 (전략 선택 지원)
   workflow_dispatch:
+    inputs:
+      strategy:
+        description: "추천 전략 선택 (all = 3개 전략 각 10게임)"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - covering_uniform
+          - covering_dirichlet
+          - covering_anti_pop
 
 permissions:
   # CSV 3종 변경 사항을 main 브랜치에 자동 커밋·푸시하기 위한 권한
@@ -42,13 +53,14 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run weekly grading, recommendation & Telegram text notify
+      - name: Run weekly grading, 3-strategy recommendation & Telegram notify
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          LOTTO_STRATEGY: ${{ github.event.inputs.strategy || 'all' }}
         run: python weekly_notify.py
 
-      - name: Run 4-strategy rolling backtest & send charts to Telegram
+      - name: Run multi-strategy rolling backtest & send charts to Telegram
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
