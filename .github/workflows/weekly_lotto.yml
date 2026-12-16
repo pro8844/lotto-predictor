@@ -2,9 +2,8 @@ name: Weekly Lotto Update, Backtest & Telegram Notify
 
 on:
   schedule:
-    # 매주 토요일 UTC 12:15 = 한국 시간(KST) 토요일 21:15
-    # (추첨 방송 20:35 이후 동행복권 API·당첨금 페이지 반영 대기 여유 확보)
-    - cron: "15 12 * * 6"
+    # 매주 월요일 UTC 00:00 = 한국 시간(KST) 월요일 09:00
+    - cron: "0 0 * * 1"
   # GitHub Actions 탭에서 수동 즉시 실행 가능
   workflow_dispatch:
 

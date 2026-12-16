@@ -248,7 +248,7 @@ def run_weekly_pipeline(
     history_csv: str = "lotto_history.csv",
     rec_csv: str = "recommended_history.csv",
     prize_csv: str = "lotto_prizes.csv",
-    n_games: int = 5,
+    n_games: int = 10,
     lookback: int = 20,
 ) -> tuple[dict, dict | None, dict | None]:
     # 1. 최신 동행복권 데이터(보너스 번호 포함) 증분 수집
@@ -372,23 +372,30 @@ def format_message(
             f"• 회차 당첨금: <b>{grade_info['total_payout']:,}원</b> (구매액 {grade_info['total_cost']:,}원)"
         )
 
+    n_games = len(prediction["games"])
     lines.extend([
         "",
         f"🔥 <b>{prediction['next_drw']}회차 모델 확률 상위 6개</b>",
         f"<code>{top6_str}</code>",
         "",
-        f"🎯 <b>{prediction['next_drw']}회차 추천 조합 (번호 터치 시 복사)</b>",
+        f"🎯 <b>{prediction['next_drw']}회차 추천 조합 {n_games}게임 (번호 터치 시 복사)</b>",
     ])
 
     copy_block_lines = []
     for idx, game in enumerate(prediction["games"], start=1):
+        if n_games > 5 and idx in (1, 6):
+            slip_no = 1 if idx == 1 else 2
+            slip_end = min(idx + 4, n_games)
+            if idx > 1:
+                lines.append("")
+            lines.append(f"<i>— {slip_no}슬립 ({idx}~{slip_end}게임) —</i>")
         nums_str = " ".join(f"{n:02d}" for n in game)
-        lines.append(f"{idx}게임  <code>{nums_str}</code>  <i>(합 {sum(game)})</i>")
-        copy_block_lines.append(f"{idx}) {nums_str}")
+        lines.append(f"{idx:2d}게임  <code>{nums_str}</code>  <i>(합 {sum(game)})</i>")
+        copy_block_lines.append(f"{idx:2d}) {nums_str}")
 
     lines.extend([
         "",
-        "📋 <b>5게임 전체 한 번에 복사</b>",
+        f"📋 <b>{n_games}게임 전체 한 번에 복사</b>",
         "<pre>" + "\n".join(copy_block_lines) + "</pre>",
     ])
 
@@ -449,7 +456,7 @@ if __name__ == "__main__":
         history_csv="lotto_history.csv",
         rec_csv="recommended_history.csv",
         prize_csv="lotto_prizes.csv",
-        n_games=5,
+        n_games=10,
     )
     message = format_message(prediction, grade_info, cumulative_stats)
     send_telegram_message(message)
