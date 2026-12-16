@@ -1,0 +1,946 @@
+from pathlib import Path
+import os
+import re
+import time
+import requests
+import numpy as np
+import pandas as pd
+from bs4 import BeautifulSoup
+from sklearn.ensemble import HistGradientBoostingClassifier
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from matplotlib import font_manager
+
+HEADERS = {"User-Agent": "Mozilla/5.0"}
+NUM_COLS = [f"num{i}" for i in range(1, 7)]
+CSV_COLS = ["drwNo", "date", *NUM_COLS, "bnusNo"]
+PRIZE_COLS = ["drwNo", "prize1", "prize2", "prize3", "prize4", "prize5", "is_actual"]
+
+FALLBACK_PRIZE_MAP = {
+    "1등": 2_000_000_000,
+    "2등": 55_000_000,
+    "3등": 1_400_000,
+    "4등": 50_000,
+    "5등": 5_000,
+}
+
+# (전략명, ML 확률 사용 여부, 통계 필터 사용 여부, 난수 시드 오프셋)
+BASELINE_NAME = "완전 무작위 기준선"
+STRATEGIES = [
+    ("ML + 통계 필터", True, True, 0),
+    ("순수 ML 확률 (필터 없음)", True, False, 100_000),
+    ("순수 통계 필터 (균등 확률)", False, True, 200_000),
+    (BASELINE_NAME, False, False, 300_000),
+]
+
+
+def get_latest_draw_no(fallback_from: int | None = None) -> int | None:
+    """동행복권 메인 페이지에서 최신 회차 번호를 파싱합니다."""
+    url = "https://www.dhlottery.co.kr/common.do?method=main"
+    try:
+        res = requests.get(url, headers=HEADERS, timeout=10)
+        res.raise_for_status()
+        soup = BeautifulSoup(res.text, "html.parser")
+        el = soup.find("strong", id="lottoDrwNo")
+        if el and el.text.strip().isdigit():
+            return int(el.text.strip())
+    except requests.RequestException:
+        pass
+
+    if fallback_from is not None:
+        probe = fallback_from + 1
+        last_valid = fallback_from
+        while True:
+            api_url = f"https://www.dhlottery.co.kr/common.do?method=getLottoNumber&drwNo={probe}"
+            try:
+                data = requests.get(api_url, headers=HEADERS, timeout=5).json()
+                if data.get("returnValue") == "success":
+                    last_valid = probe
+                    probe += 1
+                    time.sleep(0.03)
+                else:
+                    break
+            except requests.RequestException:
+                break
+        return last_valid
+
+    return None
+
+
+def fetch_draws_by_list(drw_list: list[int], sleep_sec: float = 0.03) -> pd.DataFrame:
+    """요청된 회차 목록(당첨 번호 6개 + 보너스 번호)만 동행복권 API에서 수집합니다."""
+    rows = []
+    for drw in drw_list:
+        api_url = f"https://www.dhlottery.co.kr/common.do?method=getLottoNumber&drwNo={drw}"
+        try:
+            res = requests.get(api_url, headers=HEADERS, timeout=5)
+            res.raise_for_status()
+            data = res.json()
+            if data.get("returnValue") == "success":
+                nums = sorted(int(data[f"drwtNo{i}"]) for i in range(1, 7))
+                row = {"drwNo": int(drw), "date": data["drwNoDate"]}
+                for idx, val in enumerate(nums, start=1):
+                    row[f"num{idx}"] = val
+                row["bnusNo"] = int(data["bnusNo"])
+                rows.append(row)
+        except requests.RequestException as exc:
+            print(f"[경고] {drw}회차 API 조회 실패: {exc}")
+        time.sleep(sleep_sec)
+
+    if not rows:
+        return pd.DataFrame(columns=CSV_COLS)
+    return pd.DataFrame(rows, columns=CSV_COLS).sort_values("drwNo").reset_index(drop=True)
+
+
+def load_or_update_lotto_csv(
+    csv_path: str = "lotto_history.csv",
+    start_drw: int | None = None,
+    initial_window: int = 240,
+) -> pd.DataFrame:
+    """로컬 CSV 캐시를 읽고 신규 회차 또는 bnusNo가 누락된 회차만 증분 수집합니다."""
+    path = Path(csv_path)
+
+    if path.exists() and path.stat().st_size > 0:
+        cached_df = pd.read_csv(path)
+        cached_df["drwNo"] = cached_df["drwNo"].astype(int)
+        if "bnusNo" not in cached_df.columns:
+            cached_df["bnusNo"] = pd.NA
+        cached_df["bnusNo"] = pd.to_numeric(cached_df["bnusNo"], errors="coerce").astype("Int64")
+        cached_df = (
+            cached_df[CSV_COLS]
+            .drop_duplicates(subset=["drwNo"], keep="last")
+            .sort_values("drwNo")
+            .reset_index(drop=True)
+        )
+        valid_drws = set(cached_df.loc[cached_df["bnusNo"].notna(), "drwNo"].tolist())
+        max_cached = int(cached_df["drwNo"].max())
+    else:
+        cached_df = pd.DataFrame(columns=CSV_COLS)
+        cached_df["bnusNo"] = cached_df["bnusNo"].astype("Int64")
+        valid_drws = set()
+        max_cached = None
+
+    latest_drw = get_latest_draw_no(fallback_from=max_cached)
+    if latest_drw is None:
+        if not cached_df.empty:
+            print(f"[경고] 최신 회차 조회 불가. 로컬 캐시({len(cached_df)}개 회차)를 그대로 사용합니다.")
+            cached_df["nums"] = cached_df[NUM_COLS].astype(int).values.tolist()
+            return cached_df
+        raise RuntimeError("최신 회차 번호를 가져올 수 없고 로컬 캐시 파일도 존재하지 않습니다.")
+
+    if start_drw is not None:
+        target_start = max(1, start_drw)
+    elif not cached_df.empty:
+        target_start = int(cached_df["drwNo"].min())
+    else:
+        target_start = max(1, latest_drw - initial_window + 1)
+
+    missing_drws = [d for d in range(target_start, latest_drw + 1) if d not in valid_drws]
+
+    if missing_drws:
+        print(
+            f"[당첨번호 캐시 갱신] {len(missing_drws)}건 수집 시작 "
+            f"({min(missing_drws)}회 ~ {max(missing_drws)}회)..."
+        )
+        new_df = fetch_draws_by_list(missing_drws)
+        if not new_df.empty:
+            new_df["bnusNo"] = pd.to_numeric(new_df["bnusNo"], errors="coerce").astype("Int64")
+            combined = new_df.copy() if cached_df.empty else pd.concat([cached_df, new_df], ignore_index=True)
+            combined = (
+                combined[CSV_COLS]
+                .drop_duplicates(subset=["drwNo"], keep="last")
+                .sort_values("drwNo")
+                .reset_index(drop=True)
+            )
+            combined["bnusNo"] = combined["bnusNo"].astype("Int64")
+            combined.to_csv(path, index=False, encoding="utf-8-sig")
+            cached_df = combined
+            print(f"[당첨번호 캐시 저장] {path.resolve()} (총 {len(cached_df)}개 회차)")
+    else:
+        print(f"[당첨번호 캐시 적중] 최신 {latest_drw}회차까지 저장되어 있습니다.")
+
+    cached_df["nums"] = cached_df[NUM_COLS].astype(int).values.tolist()
+    return cached_df
+
+
+def fetch_draw_prizes(drw_no: int) -> tuple[dict[str, int], bool]:
+    """동행복권 회차별 당첨결과 페이지(byWin)에서 실제 1~5등 '1게임당 당첨금액'을 파싱합니다."""
+    url = f"https://www.dhlottery.co.kr/gameResult.do?method=byWin&drwNo={drw_no}"
+    parsed: dict[str, int] = {}
+
+    try:
+        res = requests.get(url, headers=HEADERS, timeout=10)
+        res.raise_for_status()
+
+        if not res.encoding or res.encoding.lower() in ("iso-8859-1", "ascii"):
+            res.encoding = res.apparent_encoding or "euc-kr"
+
+        soup = BeautifulSoup(res.text, "html.parser")
+        table = soup.select_one("table.tbl_data.tbl_data_col")
+        if table is None:
+            for candidate in soup.find_all("table"):
+                if "1게임당 당첨금액" in candidate.get_text():
+                    table = candidate
+                    break
+
+        if table is not None:
+            prize_col_idx = 3
+            headers = [th.get_text(" ", strip=True) for th in table.select("thead th")]
+            for idx, header_text in enumerate(headers):
+                if "1게임당" in header_text:
+                    prize_col_idx = idx
+                    break
+
+            for tr in table.select("tbody tr"):
+                tds = tr.find_all("td")
+                if len(tds) <= prize_col_idx:
+                    continue
+                rank_text = tds[0].get_text(strip=True)
+                if rank_text in FALLBACK_PRIZE_MAP:
+                    digits = re.sub(r"[^0-9]", "", tds[prize_col_idx].get_text(strip=True))
+                    if digits:
+                        parsed[rank_text] = int(digits)
+    except requests.RequestException as exc:
+        print(f"[경고] {drw_no}회차 당첨금 페이지 조회 실패: {exc}")
+
+    if all(rank in parsed for rank in FALLBACK_PRIZE_MAP):
+        return parsed, True
+
+    merged = {**FALLBACK_PRIZE_MAP, **parsed}
+    return merged, False
+
+
+def load_or_update_prizes_csv(
+    drw_list: list[int],
+    csv_path: str = "lotto_prizes.csv",
+    sleep_sec: float = 0.08,
+    retry_fallback: bool = True,
+) -> dict[int, dict[str, int]]:
+    """평가 회차 목록의 실제 1~5등 당첨금을 lotto_prizes.csv에 캐싱하고 반환합니다."""
+    path = Path(csv_path)
+    target_drws = sorted(set(int(d) for d in drw_list))
+
+    if path.exists() and path.stat().st_size > 0:
+        cached_df = pd.read_csv(path)
+        cached_df["drwNo"] = cached_df["drwNo"].astype(int)
+        for i in range(1, 6):
+            cached_df[f"prize{i}"] = pd.to_numeric(cached_df[f"prize{i}"], errors="coerce").fillna(
+                FALLBACK_PRIZE_MAP[f"{i}등"]
+            ).astype(int)
+        if "is_actual" not in cached_df.columns:
+            cached_df["is_actual"] = True
+        cached_df["is_actual"] = cached_df["is_actual"].astype(bool)
+        cached_df = (
+            cached_df[PRIZE_COLS]
+            .drop_duplicates(subset=["drwNo"], keep="last")
+            .sort_values("drwNo")
+            .reset_index(drop=True)
+        )
+    else:
+        cached_df = pd.DataFrame(columns=PRIZE_COLS)
+
+    if cached_df.empty:
+        valid_drws = set()
+    elif retry_fallback:
+        valid_drws = set(cached_df.loc[cached_df["is_actual"], "drwNo"].tolist())
+    else:
+        valid_drws = set(cached_df["drwNo"].tolist())
+
+    missing_drws = [d for d in target_drws if d not in valid_drws]
+
+    if missing_drws:
+        print(
+            f"[당첨금 캐시 갱신] 평가 회차 실제 당첨금 {len(missing_drws)}건 수집 시작 "
+            f"({min(missing_drws)}회 ~ {max(missing_drws)}회)..."
+        )
+        new_rows = []
+        actual_ok = 0
+        for drw in missing_drws:
+            prize_map, is_actual = fetch_draw_prizes(drw)
+            if is_actual:
+                actual_ok += 1
+            new_rows.append({
+                "drwNo": drw,
+                "prize1": prize_map["1등"],
+                "prize2": prize_map["2등"],
+                "prize3": prize_map["3등"],
+                "prize4": prize_map["4등"],
+                "prize5": prize_map["5등"],
+                "is_actual": is_actual,
+            })
+            time.sleep(sleep_sec)
+
+        new_df = pd.DataFrame(new_rows, columns=PRIZE_COLS)
+        combined = new_df if cached_df.empty else pd.concat([cached_df, new_df], ignore_index=True)
+        combined = (
+            combined[PRIZE_COLS]
+            .drop_duplicates(subset=["drwNo"], keep="last")
+            .sort_values("drwNo")
+            .reset_index(drop=True)
+        )
+        combined.to_csv(path, index=False, encoding="utf-8-sig")
+        cached_df = combined
+        print(f"[당첨금 캐시 저장] {path.resolve()} (실제 파싱 성공 {actual_ok}/{len(missing_drws)}건)")
+    else:
+        print(f"[당첨금 캐시 적중] 평가 대상 {len(target_drws)}개 회차의 실제 당첨금이 캐싱되어 있습니다.")
+
+    prize_lookup: dict[int, dict[str, int]] = {}
+    indexed = cached_df.set_index("drwNo")
+    for drw in target_drws:
+        if drw in indexed.index:
+            row = indexed.loc[drw]
+            prize_lookup[drw] = {
+                "1등": int(row["prize1"]),
+                "2등": int(row["prize2"]),
+                "3등": int(row["prize3"]),
+                "4등": int(row["prize4"]),
+                "5등": int(row["prize5"]),
+            }
+        else:
+            prize_lookup[drw] = dict(FALLBACK_PRIZE_MAP)
+
+    return prize_lookup
+
+
+def extract_features_for_target(history_draws: list[list[int]], target_drw_no: int, lookback: int = 20) -> pd.DataFrame:
+    recent_slice = history_draws[-lookback:]
+    prev_nums = set(history_draws[-1])
+    prev_sum = sum(history_draws[-1])
+    prev_odd = sum(1 for x in history_draws[-1] if x % 2 == 1)
+    prev_low = sum(1 for x in history_draws[-1] if x <= 22)
+
+    total_counts = {n: 0 for n in range(1, 46)}
+    for draw in history_draws:
+        for x in draw:
+            total_counts[x] += 1
+
+    rows = []
+    for n in range(1, 46):
+        w5 = sum(1 for draw in history_draws[-5:] if n in draw)
+        w10 = sum(1 for draw in history_draws[-10:] if n in draw)
+        w20 = sum(1 for draw in recent_slice if n in draw)
+
+        gap = lookback
+        for idx, draw in enumerate(reversed(history_draws), start=1):
+            if n in draw:
+                gap = idx
+                break
+
+        rows.append({
+            "drwNo": target_drw_no,
+            "num": n,
+            "is_odd": int(n % 2 == 1),
+            "is_low": int(n <= 22),
+            "cum_rate": total_counts[n] / len(history_draws),
+            "freq_5": w5 / 5.0,
+            "freq_10": w10 / 10.0,
+            "freq_20": w20 / len(recent_slice),
+            "gap": gap,
+            "in_prev_draw": int(n in prev_nums),
+            "prev_sum": prev_sum,
+            "prev_odd": prev_odd,
+            "prev_low": prev_low,
+        })
+    return pd.DataFrame(rows)
+
+
+def build_training_table(df_draws: pd.DataFrame, lookback: int = 20) -> pd.DataFrame:
+    frames = []
+    all_nums_list = df_draws["nums"].tolist()
+    for t in range(lookback, len(df_draws)):
+        drw_no = int(df_draws.iloc[t]["drwNo"])
+        target_set = set(df_draws.iloc[t]["nums"])
+        feat = extract_features_for_target(all_nums_list[:t], drw_no, lookback=lookback)
+        feat["target"] = feat["num"].map(lambda x: int(x in target_set))
+        frames.append(feat)
+    return pd.concat(frames, ignore_index=True)
+
+
+def precompute_rolling_probabilities(
+    df_draws: pd.DataFrame,
+    window_size: int = 150,
+    test_draws: int = 50,
+    lookback: int = 20,
+    model_seed: int = 42,
+) -> tuple[list[int], dict[int, dict[int, float]]]:
+    feature_cols = [
+        "num", "is_odd", "is_low", "cum_rate",
+        "freq_5", "freq_10", "freq_20", "gap",
+        "in_prev_draw", "prev_sum", "prev_odd", "prev_low",
+    ]
+
+    full_feat_df = build_training_table(df_draws, lookback=lookback)
+    available_drws = sorted(full_feat_df["drwNo"].unique())
+
+    if len(available_drws) <= test_draws:
+        raise ValueError("데이터 길이가 test_draws보다 짧습니다. 수집 회차 수를 늘려주세요.")
+
+    eval_drws = available_drws[-test_draws:]
+    prob_by_drw: dict[int, dict[int, float]] = {}
+
+    for target_drw in eval_drws:
+        prior_drws = [d for d in available_drws if d < target_drw][-window_size:]
+        train_slice = full_feat_df[full_feat_df["drwNo"].isin(prior_drws)]
+        test_slice = full_feat_df[full_feat_df["drwNo"] == target_drw].copy()
+
+        model = HistGradientBoostingClassifier(
+            max_iter=120,
+            learning_rate=0.05,
+            max_depth=4,
+            random_state=model_seed,
+        )
+        model.fit(train_slice[feature_cols], train_slice["target"])
+        preds = model.predict_proba(test_slice[feature_cols])[:, 1]
+        prob_by_drw[target_drw] = dict(zip(test_slice["num"], preds))
+
+    return eval_drws, prob_by_drw
+
+
+def passes_stat_filter(picked: list[int]) -> bool:
+    """역대 당첨 번호 주요 분포 구간(합계 100~175, 극단적 홀짝·고저 편향 제외) 통과 여부"""
+    total_sum = sum(picked)
+    odd_cnt = sum(1 for x in picked if x % 2 == 1)
+    low_cnt = sum(1 for x in picked if x <= 22)
+    return (100 <= total_sum <= 175) and (odd_cnt not in (0, 6)) and (low_cnt not in (0, 6))
+
+
+def recommend_games(
+    n_games: int,
+    rng: np.random.Generator,
+    proba_by_num: dict[int, float] | None = None,
+    use_filter: bool = False,
+) -> list[list[int]]:
+    """
+    4개 전략 통합 조합 생성기:
+    - proba_by_num 지정 + use_filter=True  -> ML + 통계 필터
+    - proba_by_num 지정 + use_filter=False -> 순수 ML 확률 (필터 없음)
+    - proba_by_num=None + use_filter=True  -> 순수 통계 필터 (균등 확률)
+    - proba_by_num=None + use_filter=False -> 완전 무작위 기준선
+    """
+    nums = np.arange(1, 46)
+    probs = None
+    if proba_by_num is not None:
+        raw = np.array([proba_by_num[int(n)] for n in nums], dtype=float)
+        raw = np.clip(raw, 1e-6, None)
+        probs = raw / raw.sum()
+
+    games = []
+    seen = set()
+    guard = 0
+    while len(games) < n_games and guard < 5000:
+        guard += 1
+        picked = sorted(rng.choice(nums, size=6, replace=False, p=probs).tolist())
+        if use_filter and not passes_stat_filter(picked):
+            continue
+        key = tuple(picked)
+        if key not in seen:
+            seen.add(key)
+            games.append(picked)
+
+    while len(games) < n_games:
+        picked = sorted(rng.choice(nums, size=6, replace=False, p=probs).tolist())
+        key = tuple(picked)
+        if key not in seen:
+            seen.add(key)
+            games.append(picked)
+
+    return games
+
+
+def recommend_ml_games(
+    proba_by_num: dict[int, float],
+    n_games: int,
+    rng: np.random.Generator,
+) -> list[list[int]]:
+    """weekly_notify.py 호환용 래퍼 (ML + 통계 필터 전략)"""
+    return recommend_games(n_games=n_games, rng=rng, proba_by_num=proba_by_num, use_filter=True)
+
+
+def evaluate_games(
+    games: list[list[int]],
+    actual_set: set[int],
+    bonus_num: int | None,
+    prize_map: dict[str, int],
+    ticket_price: int,
+) -> dict:
+    """보너스 번호와 회차별 실제 1~5등 당첨금을 반영해 채점합니다."""
+    c1 = c2 = c3 = c4 = c5 = 0
+    payout = 0
+    for g in games:
+        g_set = set(g)
+        hits = len(g_set & actual_set)
+        bonus_hit = (bonus_num is not None) and (bonus_num in g_set)
+
+        if hits == 6:
+            c1 += 1
+            payout += prize_map["1등"]
+        elif hits == 5 and bonus_hit:
+            c2 += 1
+            payout += prize_map["2등"]
+        elif hits == 5:
+            c3 += 1
+            payout += prize_map["3등"]
+        elif hits == 4:
+            c4 += 1
+            payout += prize_map["4등"]
+        elif hits == 3:
+            c5 += 1
+            payout += prize_map["5등"]
+
+    cost = len(games) * ticket_price
+    profit = payout - cost
+    roi_pct = (profit / cost) * 100.0 if cost > 0 else 0.0
+    return {
+        "games": len(games),
+        "cost": cost,
+        "payout": payout,
+        "profit": profit,
+        "roi_pct": roi_pct,
+        "hit_1st": c1,
+        "hit_2nd": c2,
+        "hit_3rd": c3,
+        "hit_4th": c4,
+        "hit_5th": c5,
+    }
+
+
+def aggregate_seed_run(records: list[dict], seed: int, strategy_name: str) -> dict:
+    df = pd.DataFrame(records)
+    total_cost = int(df["cost"].sum())
+    total_payout = int(df["payout"].sum())
+    total_profit = total_payout - total_cost
+    overall_roi_pct = (total_profit / total_cost) * 100.0 if total_cost > 0 else 0.0
+
+    return {
+        "seed": seed,
+        "전략": strategy_name,
+        "1등": int(df["hit_1st"].sum()),
+        "2등": int(df["hit_2nd"].sum()),
+        "3등": int(df["hit_3rd"].sum()),
+        "4등": int(df["hit_4th"].sum()),
+        "5등": int(df["hit_5th"].sum()),
+        "총구매액": total_cost,
+        "총당첨금": total_payout,
+        "순손익": total_profit,
+        "누적수익률(%)": overall_roi_pct,
+        "회차평균수익률(%)": float(df["roi_pct"].mean()),
+    }
+
+
+def run_multi_seed_backtest(
+    df_draws: pd.DataFrame,
+    seeds: list[int],
+    window_size: int = 150,
+    test_draws: int = 50,
+    games_per_draw: int = 10,
+    lookback: int = 20,
+    prize_csv_path: str = "lotto_prizes.csv",
+    ticket_price: int = 1_000,
+):
+    eval_drws, prob_by_drw = precompute_rolling_probabilities(
+        df_draws=df_draws,
+        window_size=window_size,
+        test_draws=test_draws,
+        lookback=lookback,
+    )
+
+    prize_by_drw = load_or_update_prizes_csv(eval_drws, csv_path=prize_csv_path)
+
+    drw_to_actual = {
+        int(row["drwNo"]): (
+            set(row["nums"]),
+            int(row["bnusNo"]) if pd.notna(row["bnusNo"]) else None,
+        )
+        for _, row in df_draws.iterrows()
+    }
+
+    per_seed_rows = []
+
+    for seed in seeds:
+        rng_map = {name: np.random.default_rng(seed + offset) for name, _, _, offset in STRATEGIES}
+        records_map = {name: [] for name, _, _, _ in STRATEGIES}
+
+        for target_drw in eval_drws:
+            actual_set, bonus_num = drw_to_actual[target_drw]
+            prize_map = prize_by_drw[target_drw]
+            prob_map = prob_by_drw[target_drw]
+
+            for name, use_ml, use_filter, _ in STRATEGIES:
+                games = recommend_games(
+                    n_games=games_per_draw,
+                    rng=rng_map[name],
+                    proba_by_num=prob_map if use_ml else None,
+                    use_filter=use_filter,
+                )
+                records_map[name].append(
+                    evaluate_games(games, actual_set, bonus_num, prize_map, ticket_price)
+                )
+
+        for name, _, _, _ in STRATEGIES:
+            per_seed_rows.append(aggregate_seed_run(records_map[name], seed, name))
+
+    per_seed_df = pd.DataFrame(per_seed_rows)
+    strategy_order = [name for name, _, _, _ in STRATEGIES]
+
+    agg_summary = (
+        per_seed_df
+        .groupby("전략", sort=False)
+        .agg(
+            시드수=("seed", "count"),
+            평균_1등=("1등", "mean"),
+            평균_2등=("2등", "mean"),
+            평균_3등=("3등", "mean"),
+            평균_4등=("4등", "mean"),
+            평균_5등=("5등", "mean"),
+            평균_당첨금=("총당첨금", "mean"),
+            평균_순손익=("순손익", "mean"),
+            평균_수익률=("누적수익률(%)", "mean"),
+            수익률_표준편차=("누적수익률(%)", "std"),
+        )
+        .reindex(strategy_order)
+        .reset_index()
+    )
+
+    for col in ["평균_1등", "평균_2등", "평균_3등", "평균_4등", "평균_5등", "평균_수익률", "수익률_표준편차"]:
+        agg_summary[col] = agg_summary[col].round(3)
+    for col in ["평균_당첨금", "평균_순손익"]:
+        agg_summary[col] = agg_summary[col].round(0).astype(int)
+
+    roi_pivot = (
+        per_seed_df
+        .pivot(index="seed", columns="전략", values="누적수익률(%)")
+        .reindex(columns=strategy_order)
+        .round(2)
+    )
+
+    baseline_roi = roi_pivot[BASELINE_NAME]
+    vs_baseline_rows = []
+    for name in strategy_order:
+        if name == BASELINE_NAME:
+            continue
+        diff = roi_pivot[name] - baseline_roi
+        wins = int((diff > 0).sum())
+        losses = int((diff < 0).sum())
+        ties = int((diff == 0).sum())
+        vs_baseline_rows.append({
+            "비교전략": name,
+            "기준선대비_평균차이(%p)": round(float(diff.mean()), 2),
+            "우세(승)": wins,
+            "열세(패)": losses,
+            "무승부": ties,
+            "승률(%)": round(wins / len(seeds) * 100.0, 1),
+        })
+    vs_baseline_df = pd.DataFrame(vs_baseline_rows)
+
+    return agg_summary, vs_baseline_df, roi_pivot, per_seed_df
+
+
+def configure_korean_font() -> bool:
+    """설치된 한글 폰트를 자동 적용하고, 적용 성공 여부를 반환합니다."""
+    plt.rcParams["axes.unicode_minus"] = False
+    preferred_fonts = [
+        "Malgun Gothic",      # Windows
+        "AppleGothic",        # macOS
+        "NanumGothic",        # Linux (fonts-nanum)
+        "NanumBarunGothic",
+        "Noto Sans CJK KR",
+        "Noto Sans KR",
+    ]
+    installed = {f.name for f in font_manager.fontManager.ttflist}
+    for font_name in preferred_fonts:
+        if font_name in installed:
+            plt.rcParams["font.family"] = font_name
+            return True
+    return False
+
+
+def save_backtest_charts(
+    agg_summary: pd.DataFrame,
+    roi_pivot: pd.DataFrame,
+    output_dir: str = "charts",
+) -> tuple[Path, Path]:
+    """
+    4개 전략의 백테스팅 결과를 2개의 PNG 이미지로 저장합니다.
+    1) roi_boxplot.png  : 시드별 누적 수익률(%) 분포 박스플롯 + 개별 시드 산점도
+    2) avg_hits_bar.png : 전략별 평균 등수 적중 횟수 (5등 / 1~4등 2분할 막대그래프)
+    """
+    has_kr_font = configure_korean_font()
+    out_path = Path(output_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    strategy_order = list(roi_pivot.columns)
+    en_label_map = {
+        "ML + 통계 필터": "ML + Filter",
+        "순수 ML 확률 (필터 없음)": "ML Only",
+        "순수 통계 필터 (균등 확률)": "Filter Only",
+        "완전 무작위 기준선": "Random Baseline",
+    }
+    display_labels = (
+        strategy_order
+        if has_kr_font
+        else [en_label_map.get(s, s) for s in strategy_order]
+    )
+    colors = ["#2563EB", "#0EA5E9", "#10B981", "#64748B"]
+    n_seeds = len(roi_pivot)
+
+    # 1. 시드별 누적 수익률(%) 분포 박스플롯
+    fig, ax = plt.subplots(figsize=(10, 6))
+    data_list = [roi_pivot[col].dropna().values for col in strategy_order]
+
+    bp = ax.boxplot(
+        data_list,
+        tick_labels=display_labels,
+        patch_artist=True,
+        showmeans=True,
+        meanprops={
+            "marker": "D",
+            "markerfacecolor": "#DC2626",
+            "markeredgecolor": "#FFFFFF",
+            "markersize": 7,
+        },
+        medianprops={"color": "#111827", "linewidth": 2.0},
+        whiskerprops={"color": "#4B5563", "linewidth": 1.2},
+        capprops={"color": "#4B5563", "linewidth": 1.2},
+        flierprops={"marker": "o", "markersize": 4, "alpha": 0.4},
+    )
+
+    for patch, color in zip(bp["boxes"], colors):
+        patch.set_facecolor(color)
+        patch.set_alpha(0.35)
+        patch.set_edgecolor(color)
+        patch.set_linewidth(1.6)
+
+    jitter_rng = np.random.default_rng(0)
+    for idx, (vals, color) in enumerate(zip(data_list, colors), start=1):
+        jitter_x = idx + jitter_rng.uniform(-0.14, 0.14, size=len(vals))
+        ax.scatter(jitter_x, vals, color=color, alpha=0.55, s=22, zorder=3)
+
+        mean_val = float(np.mean(vals))
+        ax.annotate(
+            f"{mean_val:+.1f}%",
+            xy=(idx, mean_val),
+            xytext=(10, 4),
+            textcoords="offset points",
+            fontsize=9,
+            fontweight="bold",
+            color="#B91C1C",
+        )
+
+    ax.axhline(
+        0.0,
+        color="#111827",
+        linestyle="--",
+        linewidth=1.1,
+        alpha=0.7,
+        label="손익분기점 (0%)" if has_kr_font else "Break-even (0%)",
+    )
+    ax.axhline(
+        -50.0,
+        color="#F59E0B",
+        linestyle=":",
+        linewidth=1.4,
+        alpha=0.9,
+        label="이론 기대수익률 (-50%)" if has_kr_font else "Theoretical Expected (-50%)",
+    )
+
+    ax.set_title(
+        f"4개 전략 시드별 누적 수익률(%) 분포 ({n_seeds}회 반복)"
+        if has_kr_font
+        else f"Cumulative ROI (%) Distribution Across {n_seeds} Seeds",
+        fontsize=13,
+        fontweight="bold",
+        pad=14,
+    )
+    ax.set_ylabel("누적 수익률 (%)" if has_kr_font else "Cumulative ROI (%)", fontsize=11)
+    ax.grid(axis="y", linestyle="--", alpha=0.35)
+    ax.legend(loc="upper right", frameon=True)
+    plt.xticks(rotation=10)
+    fig.tight_layout()
+
+    roi_path = out_path / "roi_boxplot.png"
+    fig.savefig(roi_path, dpi=150)
+    plt.close(fig)
+
+    # 2. 평균 등수별 적중 횟수 막대그래프 (좌: 5등 / 우: 1~4등)
+    summary_indexed = agg_summary.set_index("전략").reindex(strategy_order)
+
+    fig, (ax_5th, ax_high) = plt.subplots(
+        1, 2, figsize=(13, 5.5), gridspec_kw={"width_ratios": [1.0, 1.5]}
+    )
+
+    vals_5th = summary_indexed["평균_5등"].values
+    x_pos = np.arange(len(strategy_order))
+    bars_5th = ax_5th.bar(x_pos, vals_5th, color=colors, width=0.58, alpha=0.88)
+
+    for bar, val in zip(bars_5th, vals_5th):
+        ax_5th.text(
+            bar.get_x() + bar.get_width() / 2,
+            val + max(vals_5th.max() * 0.02, 0.1),
+            f"{val:.2f}",
+            ha="center",
+            va="bottom",
+            fontsize=9.5,
+            fontweight="bold",
+        )
+
+    ax_5th.set_title("5등 평균 적중 횟수" if has_kr_font else "Avg 5th Prize Hits", fontsize=12, fontweight="bold")
+    ax_5th.set_ylabel("시드당 평균 적중 횟수" if has_kr_font else "Avg Hits per Seed", fontsize=10.5)
+    ax_5th.set_xticks(x_pos)
+    ax_5th.set_xticklabels(display_labels, rotation=15, ha="right", fontsize=9.5)
+    ax_5th.set_ylim(0, max(vals_5th.max() * 1.18, 1.0))
+    ax_5th.grid(axis="y", linestyle="--", alpha=0.35)
+
+    high_cols = ["평균_4등", "평균_3등", "평균_2등", "평균_1등"]
+    high_labels = ["4등", "3등", "2등", "1등"] if has_kr_font else ["4th", "3rd", "2nd", "1st"]
+    x_rank = np.arange(len(high_cols))
+    bar_width = 0.19
+
+    max_high = float(summary_indexed[high_cols].to_numpy().max())
+    for s_idx, (strat, label, color) in enumerate(zip(strategy_order, display_labels, colors)):
+        offset = (s_idx - (len(strategy_order) - 1) / 2) * bar_width
+        vals = [float(summary_indexed.loc[strat, col]) for col in high_cols]
+        bars = ax_high.bar(x_rank + offset, vals, width=bar_width, label=label, color=color, alpha=0.88)
+
+        for bar, val in zip(bars, vals):
+            if val > 0:
+                ax_high.text(
+                    bar.get_x() + bar.get_width() / 2,
+                    val + max(max_high * 0.02, 0.01),
+                    f"{val:.2f}" if val >= 0.1 else f"{val:.3f}",
+                    ha="center",
+                    va="bottom",
+                    fontsize=8,
+                )
+
+    ax_high.set_title("1~4등 평균 적중 횟수" if has_kr_font else "Avg 1st-4th Prize Hits", fontsize=12, fontweight="bold")
+    ax_high.set_xticks(x_rank)
+    ax_high.set_xticklabels(high_labels, fontsize=10.5)
+    ax_high.set_ylim(0, max(max_high * 1.25, 0.2))
+    ax_high.grid(axis="y", linestyle="--", alpha=0.35)
+    ax_high.legend(loc="upper right", fontsize=9, frameon=True)
+
+    fig.suptitle(
+        f"4개 전략 평균 등수별 적중 횟수 비교 ({n_seeds}회 반복)"
+        if has_kr_font
+        else f"Average Hits by Prize Rank ({n_seeds} Seeds)",
+        fontsize=13,
+        fontweight="bold",
+        y=1.02,
+    )
+    fig.tight_layout()
+
+    hits_path = out_path / "avg_hits_bar.png"
+    fig.savefig(hits_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+    return roi_path, hits_path
+
+
+def send_telegram_photo(
+    image_path: str | Path,
+    caption: str = "",
+    timeout: int = 20,
+) -> bool:
+    """로컬 이미지 파일(PNG/JPG)을 텔레그램 sendPhoto API로 전송합니다."""
+    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
+
+    if not token or not chat_id:
+        print(f"[안내] 텔레그램 환경변수가 없어 이미지 전송을 건너뜁니다: {image_path}")
+        return False
+
+    path = Path(image_path)
+    if not path.exists():
+        print(f"[경고] 전송할 이미지 파일을 찾을 수 없습니다: {path.resolve()}")
+        return False
+
+    url = f"https://api.telegram.org/bot{token}/sendPhoto"
+    safe_caption = caption[:1024]
+
+    with path.open("rb") as photo_file:
+        res = requests.post(
+            url,
+            data={"chat_id": chat_id, "caption": safe_caption},
+            files={"photo": (path.name, photo_file, "image/png")},
+            timeout=timeout,
+        )
+
+    res.raise_for_status()
+    print(f"[완료] 텔레그램 이미지 전송 성공: {path.name}")
+    return True
+
+
+def send_backtest_charts_to_telegram(
+    roi_img: str | Path,
+    hits_img: str | Path,
+    agg_summary: pd.DataFrame | None = None,
+    n_seeds: int | None = None,
+) -> None:
+    """수익률 박스플롯과 평균 적중 막대그래프 2장을 텔레그램으로 순차 전송합니다."""
+    seed_note = f" ({n_seeds}개 시드 반복)" if n_seeds is not None else ""
+
+    roi_caption_lines = [f"📊 4개 전략 누적 수익률(%) 분포{seed_note}"]
+    hits_caption_lines = [f"🎯 4개 전략 평균 등수별 적중 횟수{seed_note}"]
+
+    if agg_summary is not None and not agg_summary.empty:
+        for _, row in agg_summary.iterrows():
+            roi_caption_lines.append(
+                f"• {row['전략']}: 평균 {row['평균_수익률']:+.2f}% (표준편차 {row['수익률_표준편차']:.2f}%)"
+            )
+            hits_caption_lines.append(
+                f"• {row['전략']}: 5등 {row['평균_5등']:.2f} | 4등 {row['평균_4등']:.2f} | 3등 {row['평균_3등']:.3f}"
+            )
+
+    send_telegram_photo(roi_img, caption="\n".join(roi_caption_lines))
+    time.sleep(0.5)
+    send_telegram_photo(hits_img, caption="\n".join(hits_caption_lines))
+
+
+if __name__ == "__main__":
+    df_draws = load_or_update_lotto_csv(
+        csv_path="lotto_history.csv",
+        start_drw=None,
+        initial_window=240,
+    )
+
+    seed_list = list(range(1, 31))
+
+    agg_summary, vs_baseline_df, roi_pivot, per_seed_df = run_multi_seed_backtest(
+        df_draws=df_draws,
+        seeds=seed_list,
+        window_size=150,
+        test_draws=50,
+        games_per_draw=10,
+        lookback=20,
+        prize_csv_path="lotto_prizes.csv",
+        ticket_price=1_000,
+    )
+
+    print(f"\n=== 4개 전략 멀티 시드({len(seed_list)}회, 실제 당첨금 기준) 평균 성과 비교 ===")
+    print(agg_summary.to_string(index=False))
+
+    print(f"\n=== '{BASELINE_NAME}' 대비 전략별 맞대결(Head-to-Head) 결과 ===")
+    print(vs_baseline_df.to_string(index=False))
+
+    print("\n=== 시드별 4개 전략 누적 수익률(%) 상세 비교 (상위 10개 시드) ===")
+    print(roi_pivot.head(10).reset_index().to_string(index=False))
+
+    roi_img, hits_img = save_backtest_charts(
+        agg_summary=agg_summary,
+        roi_pivot=roi_pivot,
+        output_dir="charts",
+    )
+    print(
+        f"\n[차트 저장 완료]\n"
+        f"- 수익률 박스플롯: {roi_img.resolve()}\n"
+        f"- 평균 적중 막대그래프: {hits_img.resolve()}"
+    )
+
+    send_backtest_charts_to_telegram(
+        roi_img=roi_img,
+        hits_img=hits_img,
+        agg_summary=agg_summary,
+        n_seeds=len(seed_list),
+    )

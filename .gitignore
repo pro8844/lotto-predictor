@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+.DS_Store
+charts/
+
+# 아래 CSV 3종은 GitHub Actions 자동 커밋 대상으로 추적됩니다.
+# lotto_history.csv
+# recommended_history.csv
+# lotto_prizes.csv

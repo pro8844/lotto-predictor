@@ -1,0 +1,86 @@
+name: Weekly Lotto Update, Backtest & Telegram Notify
+
+on:
+  schedule:
+    # 매주 토요일 UTC 12:15 = 한국 시간(KST) 토요일 21:15
+    # (추첨 방송 20:35 이후 동행복권 API·당첨금 페이지 반영 대기 여유 확보)
+    - cron: "15 12 * * 6"
+  # GitHub Actions 탭에서 수동 즉시 실행 가능
+  workflow_dispatch:
+
+permissions:
+  # CSV 3종 변경 사항을 main 브랜치에 자동 커밋·푸시하기 위한 권한
+  contents: write
+
+concurrency:
+  # 수동 실행과 스케줄 실행이 겹쳐 Git push 충돌이 나는 상황 방지
+  group: weekly-lotto-pipeline
+  cancel-in-progress: false
+
+jobs:
+  weekly-pipeline:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install Korean fonts (NanumGothic) for Matplotlib
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-nanum
+          fc-cache -fv
+          rm -rf ~/.cache/matplotlib
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run weekly grading, recommendation & Telegram text notify
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python weekly_notify.py
+
+      - name: Run 4-strategy rolling backtest & send charts to Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python lotto_backtest.py
+
+      - name: Upload backtest chart PNGs as workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: backtest-charts
+          path: charts/*.png
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Commit and push updated CSV files (3종)
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          for file in lotto_history.csv recommended_history.csv lotto_prizes.csv; do
+            if [ -f "$file" ]; then
+              git add "$file"
+            fi
+          done
+
+          if git diff --cached --quiet; then
+            echo "변경된 CSV 데이터가 없어 커밋을 건너뜁니다."
+          else
+            LATEST_DRW="latest"
+            if [ -f "lotto_history.csv" ]; then
+              LATEST_DRW=$(tail -n 1 lotto_history.csv | cut -d',' -f1 | tr -d '\r')
+            fi
+            git commit -m "data: update lotto CSVs through draw ${LATEST_DRW}"
+            git push
+          fi
