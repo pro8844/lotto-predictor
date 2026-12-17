@@ -420,7 +420,7 @@ def recommend_covering_wheeling(
     # Simulated Annealing (2-opt 게임 간 번호 스왑 — 모든 번호의 degree 및 게임 크기 6 자동 보존)
     t_start = 1.5
     t_end = 0.02
-    for step in range(sa_steps):
+    for step in range(sa_steps if n_games > 1 else 0):
         if best_e <= 1e-9:
             break
         temp = t_start * ((t_end / t_start) ** (step / max(sa_steps - 1, 1)))
@@ -743,7 +743,9 @@ def fit_dirichlet_ising_params(
     # 1) 가중 단일 출현 빈도 & 균등 분포 대비 카이제곱 검정
     c_single = w @ X  # shape (45,)
     expected = (K_PICK / N_NUMS) * n_eff
-    chi2_stat = float(((c_single - expected) ** 2 / max(expected, 1e-9)).sum())
+    # 비복원 추출과 지수 가중치 보정. 균등 추첨에서 기댓값을 자유도 44에 맞춘다.
+    raw_chi2 = float(((c_single - expected) ** 2 / max(expected, 1e-9)).sum())
+    chi2_stat = raw_chi2 * (N_NUMS - 1) / (N_NUMS - K_PICK) * n_eff / float(w @ w)
 
     # Empirical Bayes 축소 집중도 alpha_0: 편향이 약할수록 균등 사전분포로 강하게 수축
     excess_disp = max(0.0, (chi2_stat - 44.0) / 15.0)
@@ -964,7 +966,7 @@ def recommend_covering_anti_pop(
     - 1~45 전체 균등 커버(30개 1회, 15개 2회) 및 모든 게임 쌍 중복 <= 1 제약을 그대로 유지하면서,
     - 2회 커버 슬롯(15개)은 Dirichlet 축소 확률 × 비인기(32~45 우대, 행운숫자/직전회차 감점) 가중치로 배정하고,
     - SA 2-opt 에너지 함수에 개별 게임의 Anti-Popularity 점수(AC값, 용지 분산, 라인/연번/끝수/생일 회피)를
-      통합해 '최고 회차당 당첨률 + 고액 당첨 시 분할 리스크 방어'를 동시에 최적화합니다.
+      통합해 중복과 가정한 선호 패턴에 동시에 감점을 줍니다.
     """
     prev_mask: np.ndarray | None = None
     recent_freq: np.ndarray | None = None
@@ -1045,7 +1047,7 @@ def recommend_covering_anti_pop(
 
     t_start = 1.6
     t_end = 0.02
-    for step in range(sa_steps):
+    for step in range(sa_steps if n_games > 1 else 0):
         temp = t_start * ((t_end / t_start) ** (step / max(sa_steps - 1, 1)))
 
         g1 = int(rng.integers(0, n_games))
@@ -1137,52 +1139,25 @@ def recommend_covering_uniform(
 
 WEEKLY_STRATEGIES: dict[str, dict] = {
     "covering_uniform": {
-        "key": "covering_uniform",
-        "order": 1,
-        "badge": "🥇",
-        "name": "전략 1. 커버링 휠링 (균등)",
-        "short_name": "커버링(균등)",
-        "seed_offset": 1000,
-        "headline": "회차당 당첨 확률 극대화 (대규모 검정 1위, p=0.0156)",
-        "description": (
-            "10게임(60칸)에 1~45번 전체를 빠짐없이 고루 배치(30개 1회 + 15개 2회)하고, "
-            "어떤 두 게임도 겹치는 번호가 최대 1개 이하(3개 조합 200개 100% 비중복)가 되도록 "
-            "Simulated Annealing으로 최적화합니다. 게임 간 당첨 사건이 겹치지 않아 "
-            "매주 최소 1게임 이상(5등+) 당첨될 확률을 수학적으로 가장 크게 끌어올립니다."
-        ),
-        "best_for": "매주 최소 5등이라도 걸릴 확률을 최대로 높이고 싶을 때",
+        "key": "covering_uniform", "order": 1, "badge": "①",
+        "name": "커버링 휠링 (균등)", "short_name": "커버링(균등)", "seed_offset": 1000,
+        "headline": "번호별 사용 횟수를 고르게 배정",
+        "description": "게임 간 공통 번호를 줄입니다. 서로 다른 두 게임도 동시에 5등이 될 수 있습니다.",
+        "best_for": "이전 균등 전략과의 비교",
     },
     "covering_dirichlet": {
-        "key": "covering_dirichlet",
-        "order": 2,
-        "badge": "🥈",
-        "name": "전략 2. 커버링 + Dirichlet 축소",
-        "short_name": "커버링+Dirichlet",
-        "seed_offset": 2000,
-        "headline": "과거 데이터 안전 반영 + 기준선 대비 수익률 승률 1위 (60%)",
-        "description": (
-            "45개 전체 커버와 게임 간 중복 <= 1 구조는 그대로 유지하면서, 2회 배정되는 15개 번호를 "
-            "Empirical Bayes Dirichlet-Multinomial 사후확률로 선정합니다. "
-            "트리 모델의 과적합을 카이제곱 기반 자동 축소(Shrinkage)로 차단해, "
-            "과거 출현 빈도를 반영하면서도 회차별 기복이 적고 안정적입니다."
-        ),
-        "best_for": "과거 출현 데이터를 과적합 없이 안전하게 반영하고 싶을 때",
+        "key": "covering_dirichlet", "order": 2, "badge": "②",
+        "name": "커버링 + Dirichlet 축소", "short_name": "커버링+Dirichlet", "seed_offset": 2000,
+        "headline": "과거 출현 빈도를 반영한 배정",
+        "description": "과거 출현 빈도를 균등 확률 쪽으로 수축한 뒤 추가 배정 번호를 선택합니다.",
+        "best_for": "빈도 가중치 효과 비교",
     },
     "covering_anti_pop": {
-        "key": "covering_anti_pop",
-        "order": 3,
-        "badge": "🥉",
-        "name": "전략 3. 커버링 + Anti-Pop 하이브리드",
-        "short_name": "커버링+AntiPop",
-        "seed_offset": 3000,
-        "headline": "1~3등 당첨 시 분할 회피 + 회차별 기복(분산) 최저",
-        "description": (
-            "45개 전체 커버·중복 <= 1 구조 위에 수동 구매자가 몰리는 패턴(생일 1~31 편중, "
-            "로또 용지 직선/뭉침 마킹, 연번, 끝수 집중, 행운 숫자, 직전 회차 복제)을 회피하고 "
-            "산술 복잡도(AC값)와 공간 분산을 극대화합니다. 매주 당첨 기복(분산)을 가장 낮추고, "
-            "1~3등 당첨 시 타인과 겹쳐 상금이 크게 깎이는 분할 리스크를 방어합니다."
-        ),
-        "best_for": "기복을 줄이면서 1~3등 당첨 시 독식·고배당을 노릴 때",
+        "key": "covering_anti_pop", "order": 3, "badge": "③",
+        "name": "커버링 + Anti-Pop", "short_name": "커버링+AntiPop", "seed_offset": 3000,
+        "headline": "수동 구매 패턴에 관한 가설 적용",
+        "description": "생일·연번 등 가정한 선호 패턴을 줄입니다. 배당 분할 감소 효과는 검증되지 않았습니다.",
+        "best_for": "가정에 따른 배치 비교",
     },
 }
 

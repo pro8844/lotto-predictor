@@ -1,6 +1,6 @@
 from pathlib import Path
 import os
-import re
+from datetime import datetime
 import time
 import requests
 import numpy as np
@@ -12,6 +12,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib import font_manager
 
+from lotto_scoring import NUM_COLS, evaluate_games
 from lotto_algorithms import (
     build_anti_popularity_context,
     fit_dirichlet_ising_params,
@@ -40,7 +41,6 @@ _LT645_SESSION = requests.Session()
 _LT645_SESSION.headers.update(HEADERS)
 _LT645_CACHE: dict[int, dict] = {}
 
-NUM_COLS = [f"num{i}" for i in range(1, 7)]
 CSV_COLS = ["drwNo", "date", *NUM_COLS, "bnusNo"]
 PRIZE_COLS = ["drwNo", "prize1", "prize2", "prize3", "prize4", "prize5", "is_actual"]
 
@@ -86,12 +86,15 @@ def _fetch_lt645_record(drw_no: int | None = None) -> dict | None:
         item = items[0]
         if not isinstance(item, dict):
             return None
-        raw_epsd = item.get("ltEpsd")
-        if raw_epsd is not None:
-            epsd = int(raw_epsd)
-            _LT645_CACHE[epsd] = item
-            if drw_key is not None and epsd != drw_key:
-                return None
+        epsd = int(item.get("ltEpsd"))
+        if epsd < 1 or (drw_key is not None and epsd != drw_key):
+            return None
+        numbers = [int(item.get(f"tm{i}WnNo")) for i in range(1, 7)]
+        numbers.append(int(item.get("bnsWnNo")))
+        if len(set(numbers)) != 7 or min(numbers) < 1 or max(numbers) > 45:
+            return None
+        _format_ymd(item.get("ltRflYmd"))
+        _LT645_CACHE[epsd] = item
         return item
     except (requests.RequestException, ValueError, TypeError) as exc:
         label = f"{drw_key}회차" if drw_key is not None else "최신 회차"
@@ -100,10 +103,10 @@ def _fetch_lt645_record(drw_no: int | None = None) -> dict | None:
 
 
 def _format_ymd(ymd: str) -> str:
-    digits = re.sub(r"[^0-9]", "", str(ymd or ""))
-    if len(digits) == 8:
-        return f"{digits[:4]}-{digits[4:6]}-{digits[6:8]}"
-    return str(ymd or "")
+    value = str(ymd)
+    if len(value) != 8 or not value.isdecimal():
+        raise ValueError("잘못된 추첨일")
+    return datetime.strptime(value, "%Y%m%d").date().isoformat()
 
 
 def get_latest_draw_no(fallback_from: int | None = None) -> int | None:
@@ -270,13 +273,14 @@ def load_or_update_prizes_csv(
     if path.exists() and path.stat().st_size > 0:
         cached_df = pd.read_csv(path)
         cached_df["drwNo"] = cached_df["drwNo"].astype(int)
+        if "is_actual" not in cached_df:
+            cached_df["is_actual"] = False
+        cached_df["is_actual"] = cached_df["is_actual"].astype(str).str.lower().eq("true")
         for i in range(1, 6):
-            cached_df[f"prize{i}"] = pd.to_numeric(cached_df[f"prize{i}"], errors="coerce").fillna(
-                FALLBACK_PRIZE_MAP[f"{i}등"]
-            ).astype(int)
-        if "is_actual" not in cached_df.columns:
-            cached_df["is_actual"] = True
-        cached_df["is_actual"] = cached_df["is_actual"].astype(bool)
+            values = pd.to_numeric(cached_df[f"prize{i}"], errors="coerce")
+            valid = values.gt(0) & values.mod(1).eq(0)
+            cached_df["is_actual"] &= valid
+            cached_df[f"prize{i}"] = values.where(valid, FALLBACK_PRIZE_MAP[f"{i}등"]).astype("int64")
         cached_df = (
             cached_df[PRIZE_COLS]
             .drop_duplicates(subset=["drwNo"], keep="last")
@@ -418,6 +422,9 @@ def precompute_rolling_probabilities(
         "in_prev_draw", "prev_sum", "prev_odd", "prev_low",
     ]
 
+    if df_draws["drwNo"].duplicated().any():
+        raise ValueError("중복 회차가 있습니다.")
+    df_draws = df_draws.sort_values("drwNo").reset_index(drop=True)
     full_feat_df = build_training_table(df_draws, lookback=lookback)
     available_drws = sorted(full_feat_df["drwNo"].unique())
 
@@ -505,59 +512,6 @@ def recommend_ml_games(
     return recommend_games(n_games=n_games, rng=rng, proba_by_num=proba_by_num, use_filter=True)
 
 
-def evaluate_games(
-    games: list[list[int]],
-    actual_set: set[int],
-    bonus_num: int | None,
-    prize_map: dict[str, int],
-    ticket_price: int,
-) -> dict:
-    """보너스 번호와 회차별 실제 1~5등 당첨금을 반영해 채점합니다."""
-    c1 = c2 = c3 = c4 = c5 = 0
-    payout = 0
-    total_matched = 0
-    for g in games:
-        g_set = set(g)
-        hits = len(g_set & actual_set)
-        total_matched += hits
-        bonus_hit = (bonus_num is not None) and (bonus_num in g_set)
-
-        if hits == 6:
-            c1 += 1
-            payout += prize_map["1등"]
-        elif hits == 5 and bonus_hit:
-            c2 += 1
-            payout += prize_map["2등"]
-        elif hits == 5:
-            c3 += 1
-            payout += prize_map["3등"]
-        elif hits == 4:
-            c4 += 1
-            payout += prize_map["4등"]
-        elif hits == 3:
-            c5 += 1
-            payout += prize_map["5등"]
-
-    cost = len(games) * ticket_price
-    profit = payout - cost
-    roi_pct = (profit / cost) * 100.0 if cost > 0 else 0.0
-    any_hit = int((c1 + c2 + c3 + c4 + c5) > 0)
-    return {
-        "games": len(games),
-        "cost": cost,
-        "payout": payout,
-        "profit": profit,
-        "roi_pct": roi_pct,
-        "any_hit": any_hit,
-        "total_matched": total_matched,
-        "hit_1st": c1,
-        "hit_2nd": c2,
-        "hit_3rd": c3,
-        "hit_4th": c4,
-        "hit_5th": c5,
-    }
-
-
 def aggregate_seed_run(records: list[dict], seed: int, strategy_name: str) -> dict:
     df = pd.DataFrame(records)
     total_cost = int(df["cost"].sum())
@@ -599,16 +553,17 @@ def run_multi_seed_backtest(
 ):
     active_strategies = strategies if strategies is not None else STRATEGIES
 
-    eval_drws, prob_by_drw = precompute_rolling_probabilities(
-        df_draws=df_draws,
-        window_size=window_size,
-        test_draws=test_draws,
-        lookback=lookback,
-    )
-
-    prize_by_drw = load_or_update_prizes_csv(eval_drws, csv_path=prize_csv_path)
-
     df_sorted = df_draws.sort_values("drwNo").reset_index(drop=True)
+    if df_sorted["drwNo"].duplicated().any() or not 0 < test_draws <= len(df_sorted):
+        raise ValueError("중복 회차 또는 잘못된 평가 구간입니다.")
+    if any(mode in {"ml_filter", "ml_only", "k_dpp"} for _, mode, _ in active_strategies):
+        eval_drws, prob_by_drw = precompute_rolling_probabilities(
+            df_sorted, window_size=window_size, test_draws=test_draws, lookback=lookback
+        )
+    else:
+        eval_drws = df_sorted["drwNo"].tail(test_draws).astype(int).tolist()
+        prob_by_drw = {}
+    prize_by_drw = load_or_update_prizes_csv(eval_drws, csv_path=prize_csv_path)
     all_drw_nos = df_sorted["drwNo"].astype(int).tolist()
     all_nums_list = df_sorted["nums"].tolist()
     drw_to_idx = {d: idx for idx, d in enumerate(all_drw_nos)}
@@ -660,7 +615,7 @@ def run_multi_seed_backtest(
         for target_drw in eval_drws:
             actual_set, bonus_num = drw_to_actual[target_drw]
             prize_map = prize_by_drw[target_drw]
-            prob_map = prob_by_drw[target_drw]
+            prob_map = prob_by_drw.get(target_drw)
 
             for name, mode, _ in active_strategies:
                 rng = rng_map[name]
@@ -846,6 +801,9 @@ def save_backtest_charts(
         "3. 2단계 k-DPP": "3. Two-Level k-DPP",
         "4. Dirichlet-Ising MCMC": "4. Dirichlet-Ising",
     }
+    for n in (10, 30):
+        for ko, en in (("무작위", "Random"), ("균등 설계", "Design"), ("통합 정책", "Policy")):
+            en_label_map[f"{n}게임 {ko}"] = f"{n} {en}"
     display_labels = (
         strategy_order
         if has_kr_font
@@ -1073,27 +1031,27 @@ def send_backtest_charts_to_telegram(
     send_telegram_photo(hits_img, caption="\n".join(hits_caption_lines))
 
 
-if __name__ == "__main__":
+def legacy_main(args):
     df_draws = load_or_update_lotto_csv(
         csv_path="lotto_history.csv",
         start_drw=None,
         initial_window=240,
     )
 
-    seed_list = list(range(1, 31))
+    seed_list = list(range(1, args.seeds + 1))
 
     agg_summary, vs_baseline_df, roi_pivot, per_seed_df = run_multi_seed_backtest(
         df_draws=df_draws,
         seeds=seed_list,
         window_size=150,
-        test_draws=50,
-        games_per_draw=10,
+        test_draws=args.draws,
+        games_per_draw=args.games or 10,
         lookback=20,
         prize_csv_path="lotto_prizes.csv",
         ticket_price=1_000,
     )
 
-    print(f"\n=== {len(STRATEGIES)}개 전략 멀티 시드({len(seed_list)}회, 실제 당첨금 기준) 평균 성과 비교 ===")
+    print(f"\n=== {len(STRATEGIES)}개 전략 멀티 시드({len(seed_list)}회, 대체 당첨금 포함 가능) 평균 성과 비교 ===")
     print(agg_summary.to_string(index=False))
 
     print(f"\n=== '{BASELINE_NAME}' 대비 전략별 맞대결(Head-to-Head) 결과 ===")
@@ -1105,7 +1063,7 @@ if __name__ == "__main__":
     roi_img, hits_img = save_backtest_charts(
         agg_summary=agg_summary,
         roi_pivot=roi_pivot,
-        output_dir="charts",
+        output_dir=args.output,
     )
     print(
         f"\n[차트 저장 완료]\n"
@@ -1113,9 +1071,59 @@ if __name__ == "__main__":
         f"- 평균 적중 막대그래프: {hits_img.resolve()}"
     )
 
+    if not args.telegram:
+        return
     send_backtest_charts_to_telegram(
         roi_img=roi_img,
         hits_img=hits_img,
         agg_summary=agg_summary,
         n_seeds=len(seed_list),
     )
+
+
+def validation_main(args):
+    from lotto_market import read_market, sync_market
+    from lotto_scoring import actual_prizes, read_history
+    from lotto_validation import chart_tables, run_portfolio_backtest, write_report
+
+    if args.refresh:
+        history = load_or_update_lotto_csv(initial_window=400)
+        market = sync_market(history)
+    else:
+        history, market = read_history(), read_market()
+    records, panel = run_portfolio_backtest(
+        history, market, actual_prizes(), draws=args.draws, seeds=args.seeds,
+        sizes=(args.games,) if args.games else (10, 30),
+    )
+    from lotto_validation import plot_intervals
+
+    summary_table = write_report(records, panel, args.output)
+    if configure_korean_font():
+        plot_intervals(summary_table, records, panel, args.output)
+    if records.roi.notna().any():
+        summary, roi = chart_tables(records)
+        roi_img, hits_img = save_backtest_charts(summary, roi, output_dir=args.output)
+        if args.telegram:
+            send_backtest_charts_to_telegram(roi_img, hits_img, summary, args.seeds)
+    else:
+        print("[안내] 실제 당첨금 데이터가 없어 수익률 차트를 생략했습니다.")
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="로또 6/45 통합 검증 (기본은 로컬 캐시)")
+    parser.add_argument("--draws", type=int, help="통합 200회, 기존 50회")
+    parser.add_argument("--seeds", type=int, default=30)
+    parser.add_argument("--games", type=int, choices=(10, 30), help="기본값은 두 예산 모두 비교")
+    parser.add_argument("--output", default="charts")
+    parser.add_argument("--refresh", action="store_true", help="검증 전에 공식 데이터 갱신")
+    parser.add_argument("--telegram", action="store_true", help="생성한 차트 전송")
+    parser.add_argument("--legacy", action="store_true", help="기존 10개 전략 온라인 백테스트")
+    args = parser.parse_args()
+    if args.draws is None:
+        args.draws = 50 if args.legacy else 200
+    if args.legacy:
+        legacy_main(args)
+    else:
+        validation_main(args)

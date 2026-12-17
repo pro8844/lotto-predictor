@@ -8,18 +8,28 @@ on:
   workflow_dispatch:
     inputs:
       strategy:
-        description: "추천 전략 선택 (all = 3개 전략 각 10게임)"
+        description: "통합 조합 설계 또는 이전 전략 선택"
         required: false
-        default: "all"
+        default: "portfolio"
         type: choice
         options:
+          - portfolio
           - all
           - covering_uniform
           - covering_dirichlet
           - covering_anti_pop
 
+      games:
+        description: "통합 설계 게임 수 (이전 전략은 각각 10게임)"
+        required: false
+        type: choice
+        default: "30"
+        options:
+          - "10"
+          - "30"
+
 permissions:
-  # CSV 3종 변경 사항을 main 브랜치에 자동 커밋·푸시하기 위한 권한
+  # CSV 4종 변경 사항을 main 브랜치에 자동 커밋·푸시하기 위한 권한
   contents: write
 
 concurrency:
@@ -53,33 +63,46 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run weekly grading, 3-strategy recommendation & Telegram notify
+      - name: Run offline regression tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Run weekly grading and portfolio recommendation
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          LOTTO_STRATEGY: ${{ github.event.inputs.strategy || 'all' }}
-        run: python weekly_notify.py
+          LOTTO_STRATEGY: ${{ github.event.inputs.strategy || 'portfolio' }}
+          PORTFOLIO_GAMES: ${{ github.event.inputs.games || '30' }}
+        run: |
+          if [ "$LOTTO_STRATEGY" = "portfolio" ]; then
+            python weekly_notify.py --n-games "$PORTFOLIO_GAMES"
+          else
+            python weekly_notify.py
+            python lotto_market.py
+          fi
 
       - name: Run multi-strategy rolling backtest & send charts to Telegram
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python lotto_backtest.py
+        run: python lotto_backtest.py --telegram
 
-      - name: Upload backtest chart PNGs as workflow artifacts
+      - name: Upload validation report and charts as workflow artifacts
         uses: actions/upload-artifact@v4
         with:
           name: backtest-charts
-          path: charts/*.png
+          path: |
+            charts/*.png
+            charts/*.csv
+            charts/validation.md
           retention-days: 30
           if-no-files-found: ignore
 
-      - name: Commit and push updated CSV files (3종)
+      - name: Commit and push updated CSV files (4종)
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          for file in lotto_history.csv recommended_history.csv lotto_prizes.csv; do
+          for file in lotto_history.csv recommended_history.csv lotto_prizes.csv lotto_market.csv; do
             if [ -f "$file" ]; then
               git add "$file"
             fi

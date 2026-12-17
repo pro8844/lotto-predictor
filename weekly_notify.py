@@ -23,6 +23,16 @@ from lotto_backtest import (
     load_or_update_prizes_csv,
 )
 
+from lotto_design import design, exact_rates, random_rates
+from lotto_market import read_market, sync_market
+from lotto_portfolio import BuyerHistory, portfolio
+from lotto_scoring import actual_prizes, check_history, read_history
+
+
+PORTFOLIO = "portfolio"
+PORTFOLIO_META = {
+    "badge": "🎯", "name": "통합 조합 설계", "short_name": "통합 설계",
+}
 DHLOTTERY_MOBILE_URL = "https://m.dhlottery.co.kr"
 DHLOTTERY_PC_BUY_URL = "https://ol.dhlottery.co.kr/olotto/game/game645.do"
 
@@ -41,6 +51,8 @@ TICKET_PRICE = 1_000
 
 
 def get_strategy_display_name(strategy_key: str) -> str:
+    if strategy_key == PORTFOLIO:
+        return PORTFOLIO_META["name"]
     if strategy_key in WEEKLY_STRATEGIES:
         meta = WEEKLY_STRATEGIES[strategy_key]
         return f"{meta['badge']} {meta['name']}"
@@ -50,15 +62,17 @@ def get_strategy_display_name(strategy_key: str) -> str:
 
 
 def resolve_strategy_keys(strategy_arg: str | None) -> list[str]:
-    raw = (strategy_arg or os.environ.get("LOTTO_STRATEGY") or "all").strip().lower()
+    raw = (strategy_arg or os.environ.get("LOTTO_STRATEGY") or PORTFOLIO).strip().lower()
+    if raw == PORTFOLIO:
+        return [PORTFOLIO]
     if raw == "all":
         return list(WEEKLY_STRATEGY_ORDER)
     keys = [k.strip() for k in raw.split(",") if k.strip()]
     invalid = [k for k in keys if k not in WEEKLY_STRATEGIES]
     if invalid or not keys:
-        valid_str = ", ".join(["all", *WEEKLY_STRATEGY_ORDER])
+        valid_str = ", ".join([PORTFOLIO, "all", *WEEKLY_STRATEGY_ORDER])
         raise ValueError(f"지원하지 않는 전략 옵션입니다: {strategy_arg!r} (가능: {valid_str})")
-    return keys
+    return list(dict.fromkeys(keys))
 
 
 def is_draw_prize_actual(drw_no: int, prize_csv: str = "lotto_prizes.csv") -> bool:
@@ -271,7 +285,9 @@ def compute_cumulative_stats(rec_df: pd.DataFrame) -> dict | None:
     if rec_df.empty:
         return None
 
-    graded = rec_df[rec_df["matched"].notna() & (rec_df["rank"] != "미추첨")]
+    incomplete = rec_df.loc[rec_df["payout"].isna(), "target_drw"]
+    graded = rec_df[rec_df["matched"].notna() & (rec_df["rank"] != "미추첨")
+                    & ~rec_df.target_drw.isin(incomplete)]
     if graded.empty:
         return None
 
@@ -359,16 +375,25 @@ def run_weekly_pipeline(
     strategies: list[str] | None = None,
     dry_run: bool = False,
 ) -> tuple[dict, dict | None, dict | None]:
-    target_strategies = strategies if strategies is not None else list(WEEKLY_STRATEGY_ORDER)
+    target_strategies = strategies if strategies is not None else [PORTFOLIO]
+    use_portfolio = target_strategies == [PORTFOLIO]
+    if use_portfolio:
+        design(n_games)
+    elif PORTFOLIO in target_strategies or not target_strategies or n_games < 1:
+        raise ValueError("통합 설계는 단독으로 선택하세요. 게임 수는 양수여야 합니다.")
 
-    # 1. 최신 동행복권 데이터(보너스 번호 포함) 증분 수집
-    df_draws = load_or_update_lotto_csv(
-        csv_path=history_csv,
-        start_drw=None,
-        initial_window=240,
-    )
-    df_draws = df_draws.sort_values("drwNo").reset_index(drop=True)
-
+    # 미리보기에서는 원격 호출과 캐시 갱신을 모두 생략한다.
+    if dry_run:
+        df_draws = read_history(history_csv)
+    else:
+        df_draws = check_history(load_or_update_lotto_csv(
+            csv_path=history_csv, start_drw=None, initial_window=400,
+        ))
+    market_path = Path(history_csv).with_name("lotto_market.csv")
+    if dry_run or not use_portfolio:
+        market = read_market(market_path)
+    else:
+        market = sync_market(df_draws, market_path, prize_path=prize_csv)
     latest_row = df_draws.iloc[-1]
     latest_drw = int(latest_row["drwNo"])
     latest_date = str(latest_row["date"])
@@ -385,45 +410,65 @@ def run_weekly_pipeline(
         ungraded_drws = set(rec_df.loc[needs_update_mask, "target_drw"].astype(int).tolist())
         needed_prize_drws |= (ungraded_drws & available_drws)
 
-    # 3. lotto_prizes.csv 공유 캐시에서 실제 1~5등 당첨금 일괄 로드/갱신
-    prize_by_drw = load_or_update_prizes_csv(
-        drw_list=sorted(needed_prize_drws),
-        csv_path=prize_csv,
-    )
+    if not dry_run:
+        load_or_update_prizes_csv(drw_list=sorted(needed_prize_drws), csv_path=prize_csv)
+    prize_by_drw = actual_prizes(prize_csv)
     latest_prizes = prize_by_drw.get(latest_drw, dict(FALLBACK_PRIZE_MAP))
-    latest_prizes_actual = is_draw_prize_actual(latest_drw, prize_csv=prize_csv)
+    latest_prizes_actual = latest_drw in prize_by_drw
 
-    # 4. 과거 누락 회차 보정 채점 및 최신 회차 채점
+    # 미확인 금액은 확정하지 않고 다음 주에 다시 확인한다.
     rec_df = backfill_ungraded_draws(rec_df, df_draws, prize_by_drw)
     rec_df, grade_info = grade_draw_recommendations(
         rec_df, latest_drw, latest_nums, latest_bonus, prize_by_drw
     )
-
+    missing_prices = needed_prize_drws - set(prize_by_drw)
+    rec_df.loc[rec_df.target_drw.isin(missing_prices), "payout"] = pd.NA
     # 5. 전체 및 전략별 누적 통계 집계
     cumulative_stats = compute_cumulative_stats(rec_df)
 
-    # 6. 전략별 다음 회차 10게임 추천 생성 (이미 기록된 전략은 기존 추천 유지)
+    # 이미 전송한 구버전 추천은 같은 회차에 덧붙이거나 덮어쓰지 않는다.
+    notice = ""
+    existing = rec_df.loc[rec_df.target_drw == next_drw, "strategy"].unique().tolist()
+    if use_portfolio and existing and PORTFOLIO not in existing:
+        if dry_run:
+            notice = "기존 추천을 보존한 통합 설계 미리보기입니다."
+        else:
+            target_strategies = [k for k in WEEKLY_STRATEGY_ORDER if k in existing]
+            if not target_strategies:
+                target_strategies = existing
+            notice = "이미 저장된 이전 추천을 유지합니다. 통합 설계는 다음 새 회차부터 적용됩니다."
+            use_portfolio = False
+    if not use_portfolio and PORTFOLIO in existing and not dry_run:
+        target_strategies = [PORTFOLIO]
+        use_portfolio = True
+        notice = "이미 저장된 통합 추천을 유지합니다."
+
     all_history_draws = df_draws["nums"].tolist()
     all_history_drw_nos = df_draws["drwNo"].astype(int).tolist()
-    _, _, _, chi2_stat = fit_dirichlet_ising_params(all_history_draws)
-    anti_ctx = build_anti_popularity_context(
-        history_draws=all_history_draws,
-        history_drw_nos=all_history_drw_nos,
-        prize_by_drw=prize_by_drw,
-    )
+    anti_ctx, chi2_stat = None, None
+    if not use_portfolio:
+        _, _, _, chi2_stat = fit_dirichlet_ising_params(all_history_draws)
+        anti_ctx = build_anti_popularity_context(all_history_draws, all_history_drw_nos, prize_by_drw)
 
     strategy_recs: list[dict] = []
     for strat_key in target_strategies:
-        meta = WEEKLY_STRATEGIES[strat_key]
-        rng = np.random.default_rng(next_drw * 10_000 + int(meta["seed_offset"]))
-        cand_games, _ = recommend_for_weekly_strategy(
-            strategy_key=strat_key,
-            n_games=n_games,
-            rng=rng,
-            history_draws=all_history_draws,
-            history_drw_nos=all_history_drw_nos,
-            prize_by_drw=prize_by_drw,
-        )
+        if strat_key == PORTFOLIO:
+            meta = PORTFOLIO_META
+            fit = BuyerHistory(df_draws, market).before(next_drw)
+            cand_games = [] if strat_key in existing else portfolio(next_drw, n_games, fit)
+        elif strat_key in existing:
+            meta = WEEKLY_STRATEGIES.get(strat_key, {
+                "badge": "📁", "name": strat_key, "short_name": strat_key,
+                "headline": "기존 추천 유지", "description": "저장된 추천을 재사용합니다.",
+                "best_for": "과거 추천 확인",
+            })
+            cand_games = []
+        else:
+            meta = WEEKLY_STRATEGIES[strat_key]
+            rng = np.random.default_rng(next_drw * 10_000 + int(meta["seed_offset"]))
+            cand_games, _ = recommend_for_weekly_strategy(
+                strat_key, n_games, rng, all_history_draws, all_history_drw_nos, prize_by_drw
+            )
         rec_df, final_games, is_new = append_next_recommendations(
             rec_df=rec_df,
             next_drw=next_drw,
@@ -435,6 +480,11 @@ def run_weekly_pipeline(
             anti_ctx=anti_ctx,
             chi2_stat=chi2_stat,
         )
+        if strat_key == PORTFOLIO:
+            if not is_new:
+                notice = f"저장된 통합 추천 {len(final_games)}게임을 그대로 유지합니다."
+            metrics.update(rates=exact_rates(final_games), random_rates=random_rates(len(final_games)),
+                           model_status=fit.status, samples=fit.samples, validation=fit.validation)
         strategy_recs.append(
             {
                 "key": strat_key,
@@ -458,6 +508,7 @@ def run_weekly_pipeline(
         "latest_prizes_actual": latest_prizes_actual,
         "next_drw": next_drw,
         "strategy_recs": strategy_recs,
+        "notice": notice,
     }
     return prediction_info, grade_info, cumulative_stats
 
@@ -473,10 +524,9 @@ def format_summary_message(
     latest_date = html.escape(str(prediction["latest_date"]))
     p = prediction["latest_prizes"]
     prize_tag = "실제" if prediction["latest_prizes_actual"] else "추정치 포함"
-    n_strats = len(prediction["strategy_recs"])
 
     lines = [
-        f"🎱 <b>[로또 6/45] {prediction['latest_drw']}회 채점 &amp; {prediction['next_drw']}회 {n_strats}대 전략 추천</b>",
+        f"🎱 <b>[로또 6/45] {prediction['latest_drw']}회 채점 &amp; {prediction['next_drw']}회 추천</b>",
         "",
         f"📌 <b>{prediction['latest_drw']}회 당첨 번호</b> ({latest_date})",
         f"👉 <code>{latest_str}</code> + 보너스 <code>{bonus_str}</code>",
@@ -485,6 +535,10 @@ def format_summary_message(
         f"📊 <b>지난주 추천 ({prediction['latest_drw']}회) 채점 결과</b>",
     ]
 
+    if not prediction["latest_prizes_actual"]:
+        lines.append("실제 당첨금 확인 전입니다. 아래 예상 금액은 확정 누계에서 제외합니다.")
+    if prediction.get("notice"):
+        lines.insert(1, html.escape(prediction["notice"]))
     if grade_info is None:
         lines.append(f"• 저장된 {prediction['latest_drw']}회차 추천 기록이 없습니다. (이번 회차부터 전략별 자동 기록)")
     else:
@@ -550,6 +604,23 @@ def format_strategy_message(
     n_games = len(games)
 
     title = html.escape(f"{meta['badge']} [{next_drw}회 추천] {meta['name']}")
+    if strat_rec["key"] == PORTFOLIO:
+        hit, recover, profit = m["rates"]
+        layout = "완전그래프" if n_games == 10 else "순환"
+        lines = [
+            f"<b>{title} · {layout} {n_games}게임</b>",
+            f"번호 {m['unique_nums']}/45 · 두 게임 최대 중복 {m['max_overlap']}개",
+            f"한 번 이상 당첨 <b>{hit:.3%}</b> · 무작위 평균 {m['random_rates'][0]:.3%}",
+            f"원금 이상 {recover:.3%} · 순이익 {profit:.3%}",
+            "공정 추첨과 고정 소액 배당 기준의 이론값입니다. 동일 게임 수에서 1등 확률은 같습니다.",
+            f"수동 1등 집계 {m['samples']}회 · 순차 검증 {m['validation']}회",
+            ("현재 평가 · " if not strat_rec["is_new"] else "") + html.escape(m["model_status"]),
+        ]
+        for start in range(0, n_games, 5):
+            group = games[start:start + 5]
+            lines.append(f"\n<b>{start + 1}~{start + len(group)}게임</b>")
+            lines.append("<pre>" + "\n".join(" ".join(f"{x:02d}" for x in g) for g in group) + "</pre>")
+        return "\n".join(lines)
     headline = html.escape(meta["headline"])
     desc = html.escape(meta["description"])
     best_for = html.escape(meta["best_for"])
@@ -673,8 +744,14 @@ def send_telegram_messages(messages: list[str], dry_run: bool = False) -> None:
         if idx == len(messages) - 1:
             payload["reply_markup"] = buy_keyboard
 
-        res = requests.post(url, json=payload, timeout=10)
-        res.raise_for_status()
+        try:
+            res = requests.post(url, json=payload, timeout=15)
+            res.raise_for_status()
+            reply = res.json()
+        except (requests.RequestException, ValueError):
+            raise RuntimeError("텔레그램 전송 결과를 확인하지 못했습니다.") from None
+        if not reply.get("ok") or not reply.get("result", {}).get("message_id"):
+            raise RuntimeError("텔레그램에서 메시지 전송을 확인하지 못했습니다.")
         print(f"[완료] 텔레그램 메시지 {idx + 1}/{len(messages)} 전송 성공 ({len(text)}자)")
         if idx < len(messages) - 1:
             time.sleep(0.4)
@@ -685,24 +762,43 @@ def send_telegram_message(text: str) -> None:
     send_telegram_messages([text])
 
 
+def send_portfolio_only(draw: int, games: int, dry_run: bool = False) -> None:
+    """기존 추천 이력과 주간 채점에 영향을 주지 않고 통합 설계 한 건만 보낸다."""
+    info, _, _ = run_weekly_pipeline(n_games=games, strategies=[PORTFOLIO], dry_run=True)
+    rec = info["strategy_recs"][0]
+    if info["next_drw"] != draw or rec["key"] != PORTFOLIO or len(rec["games"]) != games:
+        raise ValueError("요청한 회차 또는 게임 수와 통합 추천이 일치하지 않습니다.")
+    if not dry_run and not all(os.environ.get(k) for k in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")):
+        raise RuntimeError("텔레그램 전송 설정이 없습니다.")
+    message = format_strategy_message(draw, rec)
+    send_telegram_messages([message], dry_run=dry_run)
+    if not dry_run:
+        print(f"[확인] {draw}회 통합 설계 {games}게임을 텔레그램 한 건으로 전송했습니다.")
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="로또 6/45 3대 커버링 전략 주간 자동 채점 및 추천 알림"
+        description="로또 6/45 통합 설계 및 기존 전략 자동 채점"
     )
     parser.add_argument(
         "--strategy",
         type=str,
         default=None,
         help=(
-            "실행할 전략 선택 (기본: all, 쉼표 구분 가능): "
-            "all | covering_uniform | covering_dirichlet | covering_anti_pop"
+            "portfolio (기본, 단독) | all (이전 3종) | covering_uniform | covering_dirichlet | covering_anti_pop"
         ),
     )
     parser.add_argument(
         "--n-games",
         type=int,
-        default=10,
-        help="전략당 추천 게임 수 (기본: 10)",
+        default=None,
+        help="통합은 10 또는 30게임(기본 30), 이전 전략은 각 10게임 기본",
+    )
+    parser.add_argument(
+        "--portfolio-only",
+        type=int,
+        metavar="DRAW",
+        help="로컬 CSV 변경 없이 지정 회차의 통합 추천만 전송",
     )
     parser.add_argument(
         "--dry-run",
@@ -714,13 +810,16 @@ def parse_args() -> argparse.Namespace:
 
 if __name__ == "__main__":
     args = parse_args()
+    if args.portfolio_only is not None:
+        send_portfolio_only(args.portfolio_only, args.n_games if args.n_games is not None else 30, args.dry_run)
+        raise SystemExit(0)
     selected_strategies = resolve_strategy_keys(args.strategy)
 
     prediction, grade_info, cumulative_stats = run_weekly_pipeline(
         history_csv="lotto_history.csv",
         rec_csv="recommended_history.csv",
         prize_csv="lotto_prizes.csv",
-        n_games=args.n_games,
+        n_games=args.n_games if args.n_games is not None else (30 if selected_strategies == [PORTFOLIO] else 10),
         strategies=selected_strategies,
         dry_run=args.dry_run,
     )

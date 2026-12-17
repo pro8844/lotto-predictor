@@ -1,0 +1,43 @@
+name: Send portfolio to Telegram
+run-name: Send portfolio for draw ${{ inputs.draw }} (${{ inputs.games }} games)
+
+on:
+  workflow_dispatch:
+    inputs:
+      draw:
+        description: "전송할 회차 (저장된 최신 추첨의 다음 회차)"
+        required: true
+        type: number
+      games:
+        description: "통합 설계 게임 수"
+        type: choice
+        required: true
+        default: "30"
+        options:
+          - "10"
+          - "30"
+
+permissions:
+  contents: read
+
+jobs:
+  send:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - name: Send only the requested portfolio
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DRAW: ${{ inputs.draw }}
+          GAMES: ${{ inputs.games }}
+        run: python weekly_notify.py --portfolio-only "$DRAW" --n-games "$GAMES"
